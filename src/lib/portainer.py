@@ -213,8 +213,20 @@ def fetch_container_logs(
         if not r.is_success:
             return f"[log fetch failed: HTTP {r.status_code}]"
 
-    # Docker log stream has an 8-byte header per frame; strip it for readability
-    raw = r.content
+    return demux_log_stream(r.content)
+
+
+def demux_log_stream(raw: bytes) -> str:
+    """Decode a Docker /logs body.
+
+    Non-TTY containers send multiplexed frames with an 8-byte header
+    ([stream 0/1/2, 0, 0, 0, size]). TTY containers (Config.Tty=true) send raw
+    text with no headers; parsing that as frames ate the first 8 bytes and
+    could garble the rest, so treat anything without a valid header as raw.
+    """
+    if len(raw) < 8 or raw[0] not in (0, 1, 2) or raw[1:4] != b"\x00\x00\x00":
+        return raw.decode("utf-8", errors="replace").replace("\r\n", "\n").rstrip("\n")
+
     lines = []
     i = 0
     while i < len(raw):
@@ -229,7 +241,7 @@ def fetch_container_logs(
             pass
         i += 8 + size
 
-    return "\n".join(lines) if lines else r.text
+    return "\n".join(lines)
 
 
 # ── Images ────────────────────────────────────────────────────────────────────

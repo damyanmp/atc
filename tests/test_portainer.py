@@ -204,3 +204,24 @@ class TestLogQueryParams:
         from lib.portainer import log_query_params
         assert log_query_params(60, 300, now=1e9)["tail"] == 300
         assert log_query_params(60, 0, now=1e9)["tail"] == 1
+
+
+class TestDemuxLogStream:
+    def test_multiplexed_frames(self):
+        from lib.portainer import demux_log_stream
+        def frame(stream, text):
+            b = text.encode()
+            return bytes([stream, 0, 0, 0]) + len(b).to_bytes(4, "big") + b
+        raw = frame(1, "2026-12-01T00:00:00Z out\n") + frame(2, "2026-12-01T00:00:01Z err\n")
+        assert demux_log_stream(raw).splitlines() == [
+            "2026-12-01T00:00:00Z out", "2026-12-01T00:00:01Z err"]
+
+    def test_tty_raw_text_keeps_first_bytes(self):
+        from lib.portainer import demux_log_stream
+        raw = b"2026-12-01T17:54:00Z crond: wakeup\r\n2026-12-01T17:55:00Z next\r\n"
+        assert demux_log_stream(raw).splitlines() == [
+            "2026-12-01T17:54:00Z crond: wakeup", "2026-12-01T17:55:00Z next"]
+
+    def test_empty(self):
+        from lib.portainer import demux_log_stream
+        assert demux_log_stream(b"") == ""

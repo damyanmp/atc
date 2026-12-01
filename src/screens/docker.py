@@ -257,16 +257,25 @@ class DockerLogsScreen(Screen):
         try:
             from lib.portainer import fetch_container_logs
             pt_cfg = self.config.portainer
-            text = fetch_container_logs(pt_cfg, self.env_id, self.container_id, tail=300)
+            # No time window: the TUI wants "last N lines", however old. The
+            # CLI's 2h default (since 240e626 made --since a real window) left
+            # this view blank for any container quiet for 2h.
+            text = fetch_container_logs(
+                pt_cfg, self.env_id, self.container_id, since_seconds=0, tail=300
+            )
+            lines = text.splitlines()
 
             log = self.query_one("#log-view", Log)
             self.app.call_from_thread(log.clear)
-            for line in text.splitlines():
-                self.app.call_from_thread(log.write_line, line)
+            if lines:
+                self.app.call_from_thread(log.write_lines, lines)
+            else:
+                self.app.call_from_thread(log.write_line, "(no log output)")
 
             self.app.call_from_thread(
                 self.query_one("#status-bar", Static).update,
-                f"{self.env_name} / {self.container_name}  |  R Refresh  |  Esc back",
+                f"{self.env_name} / {self.container_name}  |  last {len(lines)} lines"
+                "  |  R Refresh  |  Esc back",
             )
         except Exception as e:
             self.app.call_from_thread(
