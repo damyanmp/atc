@@ -48,10 +48,6 @@ are done deliberately. Don't treat a ruff/mypy failure as a merge blocker,
 but don't add *new* ruff findings either — check the diff is clean on rules
 in `pyproject.toml`'s `[tool.ruff.lint] select`.
 
-One known pre-existing test failure, unrelated to config-path work:
-`tests/test_config.py::TestLoadConfig::test_scripts_dir_default` expects the
-old `"../../"` default from before the 2026-09-08 repo split; not yet fixed.
-
 `pyproject.toml` sets `pythonpath = ["src", "src/lib"]` for pytest, so tests
 import modules the same bare way runtime code does (`from config import …`,
 `from lib.pihole import …`) — don't add `sys.path` hacks in test files.
