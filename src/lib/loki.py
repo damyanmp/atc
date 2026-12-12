@@ -124,3 +124,191 @@ def fetch_pihole_events(
     query = f'{{job="pihole"}} |~ `(?i)(?:{PIHOLE_LOG_TERMS})`'
     rows = query_range(cfg, query, window_minutes, limit)
     return [(ts, host, line) for ts, host, line in rows if _PIHOLE_LOG_PATTERN.search(line)]
+
+
+# ── Generic log fetch (backs `atc logs`) ──────────────────────────────────────
+#
+# Agents and humans kept hand-rolling the same curl/LogQL against Loki to grab
+# "the last hour of container X" or "errors on host Y". These helpers turn the
+# common filters into LogQL so the fetch is one command; reading the lines is
+# still the caller's job.
+
+_DURATION_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhdw]?)\s*$", re.IGNORECASE)
+_DURATION_UNITS = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+
+# Loki rejects selectors with no non-empty matcher; this matches every stream.
+ALL_STREAMS = '{job=~".+"}'
+
+
+def parse_duration(text: str) -> int:
+    """'90' / '90s' / '15m' / '2h' / '3d' / '1w' -> seconds. Raises ValueError."""
+    m = _DURATION_RE.match(str(text))
+    if not m:
+        raise ValueError(f"bad duration {text!r} (use e.g. 30s, 15m, 2h, 3d)")
+    return int(float(m.group(1)) * _DURATION_UNITS[m.group(2).lower()])
+
+
+def _logql_str(value: str) -> str:
+    """Quote a value as a LogQL double-quoted string."""
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _re_escape(value: str) -> str:
+    # RE2 metacharacters; keeps user filters literal unless they opt into regex.
+    return re.sub(r"([.^$*+?()\[\]{}|\\])", r"\\\1", value)
+
+
+def build_selector(
+    host: str | None = None,
+    job: str | None = None,
+    container: str | None = None,
+    labels: dict[str, str] | None = None,
+) -> str:
+    """Stream selector from friendly filters.
+
+    host: case-insensitive exact match (the same host can arrive as "NAS" and
+    "nas" from different shippers). container: case-insensitive
+    substring, so compose prefixes/suffixes ("myapp-api-1") still match "api".
+    job and labels: exact.
+    """
+    parts: list[str] = []
+    if host:
+        parts.append(f"host=~{_logql_str('(?i)' + _re_escape(host))}")
+    if job:
+        parts.append(f"job={_logql_str(job)}")
+    if container:
+        parts.append(f"container=~{_logql_str('(?i).*' + _re_escape(container) + '.*')}")
+    for k, v in (labels or {}).items():
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+            raise ValueError(f"bad label name {k!r}")
+        parts.append(f"{k}={_logql_str(v)}")
+    return "{" + ", ".join(parts) + "}" if parts else ALL_STREAMS
+
+
+def build_query(
+    selector: str,
+    grep: list[str] | None = None,
+    exclude: list[str] | None = None,
+    regex: bool = False,
+    case_sensitive: bool = False,
+) -> str:
+    """Append line filters. Each --grep must match (AND); each --exclude drops."""
+    flag = "" if case_sensitive else "(?i)"
+    q = selector
+    for g in grep or []:
+        pat = g if regex else _re_escape(g)
+        q += f" |~ {_logql_str(flag + pat)}"
+    for x in exclude or []:
+        pat = x if regex else _re_escape(x)
+        q += f" !~ {_logql_str(flag + pat)}"
+    return q
+
+
+def fetch_lines(
+    cfg: LokiConfig,
+    query: str,
+    since_s: int,
+    until_s: int = 0,
+    limit: int = 200,
+    now: float | None = None,
+) -> list[dict]:
+    """Most recent `limit` lines in [now-since, now-until], returned oldest first.
+
+    Each row: {"ts": ISO-8601 UTC, "labels": {...}, "line": str}.
+    """
+    now = time.time() if now is None else now
+    end_ns = int((now - until_s) * 1e9)
+    start_ns = int((now - since_s) * 1e9)
+    if start_ns >= end_ns:
+        raise ValueError("--since must be further back than --until")
+    params = {
+        "query": query,
+        "start": str(start_ns),
+        "end": str(end_ns),
+        "limit": str(limit),
+        "direction": "backward",
+    }
+    with httpx.Client(verify=cfg.verify_ssl, timeout=30) as client:
+        r = client.get(f"{cfg.base_url}/loki/api/v1/query_range", params=params)
+        if not r.is_success:
+            raise RuntimeError(f"Loki query_range HTTP {r.status_code}: {r.text[:300]}")
+        data = r.json()
+    return parse_streams(data)
+
+
+def parse_streams(data: dict) -> list[dict]:
+    rows: list[dict] = []
+    for stream in data.get("data", {}).get("result", []):
+        labels = stream.get("stream", {}) or {}
+        for ts_ns, line in stream.get("values", []):
+            rows.append({
+                "_ns": int(ts_ns),
+                "ts": datetime.fromtimestamp(int(ts_ns) / 1e9, tz=UTC).isoformat(timespec="seconds"),
+                "labels": labels,
+                "line": line,
+            })
+    rows.sort(key=lambda r: r["_ns"])
+    for r in rows:
+        del r["_ns"]
+    return rows
+
+
+def count_by(cfg: LokiConfig, query: str, since_s: int, by: str = "host,container",
+             now: float | None = None) -> list[dict]:
+    """Line counts per label set over the window (cheap; no lines transferred)."""
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(,[A-Za-z_][A-Za-z0-9_]*)*", by):
+        raise ValueError(f"bad --by {by!r}")
+    now = time.time() if now is None else now
+    q = f"sum by ({by}) (count_over_time({query} [{int(since_s)}s]))"
+    with httpx.Client(verify=cfg.verify_ssl, timeout=30) as client:
+        r = client.get(f"{cfg.base_url}/loki/api/v1/query",
+                       params={"query": q, "time": str(int(now * 1e9))})
+        if not r.is_success:
+            raise RuntimeError(f"Loki query HTTP {r.status_code}: {r.text[:300]}")
+        data = r.json()
+    out = [
+        {"labels": res.get("metric", {}), "count": int(float(res["value"][1]))}
+        for res in data.get("data", {}).get("result", [])
+    ]
+    out.sort(key=lambda x: -x["count"])
+    return out
+
+
+def label_values(cfg: LokiConfig, label: str | None, since_s: int,
+                 now: float | None = None) -> list[str]:
+    """Label names (label=None) or the values seen for one label in the window."""
+    now = time.time() if now is None else now
+    params = {"start": str(int((now - since_s) * 1e9)), "end": str(int(now * 1e9))}
+    path = "/loki/api/v1/labels" if not label else f"/loki/api/v1/label/{label}/values"
+    with httpx.Client(verify=cfg.verify_ssl, timeout=15) as client:
+        r = client.get(f"{cfg.base_url}{path}", params=params)
+        if not r.is_success:
+            raise RuntimeError(f"Loki labels HTTP {r.status_code}: {r.text[:300]}")
+        return sorted(r.json().get("data") or [], key=str.lower)
+
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_NORM_RE = re.compile(r"0x[0-9a-fA-F]+|[0-9a-fA-F]{8,}|\d+")
+
+
+def strip_ansi(line: str) -> str:
+    return _ANSI_RE.sub("", line)
+
+
+def collapse_repeats(rows: list[dict]) -> list[dict]:
+    """Merge consecutive lines from the same stream that differ only in numbers/
+    hex ids (timestamps, ports, request ids). Keeps the first line and adds
+    "repeat" (total count) and "last_ts". Order is preserved, nothing reordered,
+    so a burst of identical health checks costs one line instead of hundreds.
+    """
+    out: list[dict] = []
+    prev_key = None
+    for r in rows:
+        key = (tuple(sorted(r["labels"].items())), _NORM_RE.sub("#", r["line"]))
+        if out and key == prev_key:
+            out[-1]["repeat"] = out[-1].get("repeat", 1) + 1
+            out[-1]["last_ts"] = r["ts"]
+            continue
+        out.append(dict(r))
+        prev_key = key
+    return out

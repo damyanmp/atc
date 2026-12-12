@@ -8,6 +8,20 @@ track breaking config/CLI changes.
 ## [Unreleased]
 
 ### Added
+- `atc logs` — fetch Loki logs in one call: `--host/-H` (case-insensitive),
+  `--container/-c` (substring), `--job/-j`, `--label k=v`, `--grep/-g` /
+  `--exclude/-x` (literal, or RE2 with `-E`), `--since/--until` (`15m`, `2h`,
+  `3d`), `-n` (cap 5000), `--count` per host/container, raw `--query`.
+  Lines print oldest first, ANSI codes stripped, and consecutive lines that
+  differ only in numbers/ids collapse to one with `[×N]` (`--no-collapse`).
+  `-o json` lists labels once per stream. `atc logs labels [name]` lists
+  what you can filter on. Exit 3 = no lines.
+- `atc unifi vpn [--key PUBKEY|NAME]` — WireGuard server(s), registered peers
+  (key fingerprints only), live connections and remote-user counts. `--key`
+  exits 1 when no peer matches (client key not registered on the server).
+- `atc unifi client <query> [--offline]` — one client's IP, network, AP,
+  signal, satisfaction, uptime and last-seen, matched by name/hostname/MAC/
+  IP/vendor. Exit 1 on no match.
 - `atc export [FILE]` / `atc import FILE` — move an install to a new machine.
   One passphrase-encrypted bundle (scrypt + AES-256-GCM) holds every indexed
   secret, `local_only` flags, the auth PIN, and `config.yaml` +
