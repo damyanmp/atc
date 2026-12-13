@@ -201,6 +201,8 @@ atc  Air Traffic Control — homelab management CLI
 │   │   stack (matched by name).
 │   └── volumes  --env/-e <text>  List volumes across all Portainer
 │       environments.
+├── export  [out] --force  Export all secrets + config into ONE
+│   passphrase-encrypted file.
 ├── get  Query cluster state — nodes, VMs, LXCs, and all hosts
 │   ├── hosts (ls)  -l/--label <text> -o <choice> -j  List all hosts — Proxmox
 │   │   VMs, LXCs, and standalone Beszel-only hosts.
@@ -224,8 +226,13 @@ atc  Air Traffic Control — homelab management CLI
 │   │   pending updates.
 │   └── updates  List pending updates (core, supervisor, OS, HACS, integrations,
 │       add-ons).
+├── import  <src> --overwrite --dry-run --yes/-y  Restore secrets + config from
+│   an `atc export` bundle.
 ├── init  [section] --config <path>  Interactive setup wizard — pick which
 │   integrations to configure.
+├── logs  Fetch logs from Loki by host / container / job, with grep filters
+│   └── labels  [name] --since <text> -o <choice>  What can I filter on? Label
+│       names, or the values seen for one label.
 ├── media  Media pipeline: Seerr · Radarr · Sonarr · Plex · Streams
 │   ├── calendar  [days] --radarr --sonarr --pick/-p <integer> -o <choice>  Show
 │   │   Radarr and Sonarr releases. Positive days = upcoming, negative = past.
@@ -315,8 +322,7 @@ atc  Air Traffic Control — homelab management CLI
 │   standalone hosts. (alias: get hosts)
 ├── push-key  [selector] --key-file/-k <text> --yes/-y  Push your SSH public key
 │   to guests without needing existing SSH access.
-├── quick  Publish quick throwaway files/pages via your configured 'quick'
-│   stack
+├── quick  Publish quick throwaway files/pages via your configured 'quick' stack
 │   ├── bootstrap  --target <text> --dry-run --yes/-y  Set up (or upgrade) the
 │   │   'quick' stack, Pi-hole A record, and NPM proxy host.
 │   ├── list  List what's currently published (fetches the live /directory
@@ -352,11 +358,15 @@ atc  Air Traffic Control — homelab management CLI
 ├── stop  <selector> -l/--label <text> --yes/-y  Gracefully shut down guest(s).
 ├── tree  Show all commands and their arguments as a tree.
 ├── unifi  Query the UniFi Network controller
+│   ├── client  <query> --offline/-a -o <choice>  Detail for matching clients:
+│   │   IP, network, AP/port, signal, satisfaction, last seen.
 │   ├── clients  -o <choice>  List currently-connected UniFi clients.
 │   ├── ports  -o <choice> --device <text> --up-only  Live per-switch-port
 │   │   throughput + LAG membership.
-│   └── stats  -o <choice> --min-mbps <float>  Live per-client throughput
-│       (current tx/rx Mbps + link speed) from the UniFi controller.
+│   ├── stats  -o <choice> --min-mbps <float>  Live per-client throughput
+│   │   (current tx/rx Mbps + link speed) from the UniFi controller.
+│   └── vpn  --key/-k <text> --peers -o <choice>  WireGuard server status:
+│       enabled/port/subnet, registered peers, live connections.
 ├── update  Run apt updates on nodes, VMs, or LXCs
 │   ├── hosts  [selector] -l/--label <text> --yes/-y --verbose/-v  Run apt
 │   │   upgrade on VMs and LXC containers.

@@ -2826,6 +2826,275 @@ def unifi_ports(
     console.print(f"\n[dim]{len(ports)} port(s) shown[/]")
 
 
+@unifi_app.command("vpn")
+def unifi_vpn(
+    key: str = typer.Option(None, "--key", "-k",
+                            help="Check whether a peer with this public key (or key prefix / name) is registered"),
+    peers: bool = typer.Option(True, "--peers/--no-peers", help="List registered peers"),
+    output: _Out = typer.Option(_Out.table, "-o", help="Output format: table | json"),
+) -> None:
+    """WireGuard server status: enabled/port/subnet, registered peers, live connections.
+
+    `--key <pubkey>` answers "is this client's key registered on the server?" — the
+    usual cause of a client that shows Connected but passes no traffic.
+    Read-only. Private keys are never printed; public keys show as a fingerprint
+    (full key only in -o json).
+    """
+    from lib.unifi import fetch_vpn_status, match_peer
+    cfg = _load()
+    unifi_cfg = _unifi_cfg(cfg)
+    vpn = fetch_vpn_status(unifi_cfg, site=unifi_cfg.site)
+    hits = match_peer(vpn, key) if key else None
+
+    if output == _Out.json:
+        out = dict(vpn)
+        if key is not None:
+            out["key_query"] = key
+            out["key_matches"] = hits
+        print(_json.dumps(out, indent=2))
+        if key is not None and not hits:
+            raise typer.Exit(1)
+        return
+
+    if not vpn["servers"]:
+        console.print("[yellow]No WireGuard server configured.[/]")
+    for srv in vpn["servers"]:
+        state = "[green]enabled[/]" if srv["enabled"] else "[red]disabled[/]"
+        console.print(f"[bold]{srv['name']}[/]  {state}  udp/{srv['port']}  subnet {srv['subnet']}  "
+                      f"iface {srv['interface']}  server key {srv['server_key_fp']}", soft_wrap=True)
+        if peers:
+            t = Table(box=box.SIMPLE, show_header=True, pad_edge=False)
+            t.add_column("Peer", style="bold")
+            t.add_column("Tunnel IP")
+            t.add_column("Key")
+            for p in srv["peers"]:
+                t.add_row(p["name"], p["interface_ip"] or "—", p["key_fp"])
+            console.print(t)
+    console.print(f"Active remote users: {vpn['remote_users_active']}   "
+                  f"inactive: {vpn['remote_users_inactive']}   "
+                  f"live connections: {len(vpn['active_connections'])}")
+    for c in vpn["active_connections"]:
+        console.print(f"  {_json.dumps(c)}", markup=False, highlight=False)
+    if key is not None:
+        if hits:
+            for h in hits:
+                console.print(f"[green]Key/name match:[/] {h['name']} on {h['server']} ({h['key_fp']})")
+        else:
+            console.print(f"[red]No registered peer matches {key!r}[/] — the server will ignore that client.")
+            raise typer.Exit(1)
+
+
+@unifi_app.command("client")
+def unifi_client(
+    query: str = typer.Argument(..., help="Name, hostname, MAC, IP or vendor substring"),
+    offline: bool = typer.Option(False, "--offline/--online-only", "-a",
+                                 help="Also search known-but-disconnected clients"),
+    output: _Out = typer.Option(_Out.table, "-o", help="Output format: table | json"),
+) -> None:
+    """Detail for matching clients: IP, network, AP/port, signal, satisfaction, last seen.
+
+    Exit 1 when nothing matches.
+    """
+    from lib.unifi import find_clients
+    cfg = _load()
+    unifi_cfg = _unifi_cfg(cfg)
+    rows = find_clients(unifi_cfg, query, site=unifi_cfg.site, include_offline=offline)
+    if output == _Out.json:
+        print(_json.dumps(rows, indent=2))
+    else:
+        if not rows:
+            console.print(f"[yellow]No client matches {query!r}[/]"
+                          + ("" if offline else " (try --offline)"))
+        for r in rows:
+            head = r.get("name") or r.get("hostname") or r.get("mac")
+            state = "[green]online[/]" if r["online"] else "[dim]offline[/]"
+            console.print(f"[bold]{head}[/]  {state}")
+            for k, v in r.items():
+                if k in ("name", "online"):
+                    continue
+                if k == "last_seen_ago_s":
+                    v = _fmt_ago(v)
+                elif k in ("first_seen", "last_seen") and isinstance(v, int):
+                    v = datetime.fromtimestamp(v).strftime("%Y-%m-%d %H:%M")
+                elif k == "uptime" and isinstance(v, int):
+                    v = _fmt_ago(v).replace(" ago", "")
+                console.print(f"  {k:<18} {v}", markup=False, highlight=False)
+    if not rows:
+        raise typer.Exit(1)
+
+
+def _fmt_ago(sec: int) -> str:
+    sec = int(sec or 0)
+    for unit, n in (("d", 86400), ("h", 3600), ("m", 60)):
+        if sec >= n:
+            return f"{sec // n}{unit} ago"
+    return f"{sec}s ago"
+
+
+# ── logs (Loki) ───────────────────────────────────────────────────────────────
+
+logs_app = typer.Typer(
+    help="Fetch logs from Loki by host / container / job, with grep filters",
+    rich_markup_mode="rich",
+    invoke_without_command=True,
+)
+app.add_typer(logs_app, name="logs")
+
+_LOGS_MAX_LIMIT = 5000
+
+
+def _loki_cfg(cfg):
+    if cfg.loki is None:
+        console.print("[red]No loki config in config.yaml[/]")
+        raise typer.Exit(1)
+    return cfg.loki
+
+
+def _parse_label_opts(items: list[str] | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for it in items or []:
+        if "=" not in it:
+            raise typer.BadParameter(f"--label wants key=value, got {it!r}")
+        k, v = it.split("=", 1)
+        out[k.strip()] = v.strip()
+    return out
+
+
+def _stream_tag(labels: dict) -> str:
+    host = labels.get("host", "")
+    ctr = labels.get("container") or labels.get("unit") or labels.get("service_name") or ""
+    job = labels.get("job", "")
+    tag = host or job
+    if ctr:
+        tag = f"{tag}/{ctr}" if tag else ctr
+    return tag or "-"
+
+
+@logs_app.callback()
+def logs_fetch(
+    ctx: typer.Context,
+    host: str = typer.Option(None, "--host", "-H", help="Host label (case-insensitive exact)"),
+    container: str = typer.Option(None, "--container", "-c", help="Container name substring"),
+    job: str = typer.Option(None, "--job", "-j", help="Job label: docker | journal | syslog | pihole | …"),
+    label: list[str] = typer.Option(None, "--label", "-l", help="Extra exact label match key=value (repeatable)"),
+    grep: list[str] = typer.Option(None, "--grep", "-g", help="Line must contain this (repeatable = AND)"),
+    exclude: list[str] = typer.Option(None, "--exclude", "-x", help="Drop lines containing this (repeatable)"),
+    regex: bool = typer.Option(False, "--regex", "-E", help="Treat --grep/--exclude as RE2 regex"),
+    case_sensitive: bool = typer.Option(False, "--case-sensitive", "-s"),
+    query: str = typer.Option(None, "--query", "-q", help="Raw LogQL; overrides the filters above"),
+    since: str = typer.Option("1h", "--since", help="Window start, back from now: 30s 15m 2h 3d"),
+    until: str = typer.Option("0", "--until", help="Window end, back from now (default now)"),
+    limit: int = typer.Option(200, "-n", "--limit", help=f"Max lines (newest kept), cap {_LOGS_MAX_LIMIT}"),
+    max_line: int = typer.Option(400, "--max-line", help="Truncate each line to N chars (0 = no limit)"),
+    collapse: bool = typer.Option(True, "--collapse/--no-collapse",
+                                  help="Merge consecutive lines that differ only in numbers/ids (×N)"),
+    raw: bool = typer.Option(False, "--raw", help="Keep ANSI colour codes"),
+    count: bool = typer.Option(False, "--count", help="Only line counts per host/container, no lines"),
+    by: str = typer.Option("host,container", "--by", help="Grouping for --count"),
+    output: _Out = typer.Option(_Out.table, "-o", help="table (plain text lines) | json"),
+) -> None:
+    """Grab logs from Loki in one call. Oldest-first; stdout only carries log data.
+
+    Examples:
+      atc logs -c api --since 30m -g error
+      atc logs -H node1 -j journal --since 6h -g "oom|killed" -E
+      atc logs -H nas -c sync --since 2d -n 50
+      atc logs -j docker --since 24h --count
+      atc logs labels container
+    """
+    if ctx.invoked_subcommand:
+        return
+    import httpx
+
+    from lib.loki import (build_query, build_selector, collapse_repeats, count_by, fetch_lines,
+                          parse_duration, strip_ansi)
+    cfg = _load()
+    loki_cfg = _loki_cfg(cfg)
+    err = Console(stderr=True, soft_wrap=True)
+    try:
+        since_s, until_s = parse_duration(since), parse_duration(until)
+        q = query or build_query(
+            build_selector(host=host, job=job, container=container, labels=_parse_label_opts(label)),
+            grep=grep, exclude=exclude, regex=regex, case_sensitive=case_sensitive,
+        )
+    except ValueError as e:
+        err.print(f"[red]{e}[/]")
+        raise typer.Exit(2) from None
+    if limit < 1 or limit > _LOGS_MAX_LIMIT:
+        err.print(f"[red]-n must be 1..{_LOGS_MAX_LIMIT}[/]")
+        raise typer.Exit(2)
+
+    try:
+        if count:
+            rows = count_by(loki_cfg, q, since_s, by=by)
+        else:
+            rows = fetch_lines(loki_cfg, q, since_s, until_s, limit=limit)
+    except (RuntimeError, ValueError, httpx.HTTPError) as e:
+        err.print(f"[red]Loki error:[/] {e}", markup=True, highlight=False)
+        err.print(f"[dim]query: {q}[/]", highlight=False)
+        raise typer.Exit(1) from None
+
+    if count:
+        if output == _Out.json:
+            print(_json.dumps({"query": q, "since": since, "groups": rows}, indent=2))
+        else:
+            for r in rows:
+                key = " ".join(f"{k}={v}" for k, v in sorted(r["labels"].items())) or "(all)"
+                print(f"{r['count']:>8}  {key}")
+            err.print(f"[dim]{sum(r['count'] for r in rows)} lines in {since} · {q}[/]", highlight=False)
+        return
+
+    fetched = len(rows)
+    if not raw:
+        for r in rows:
+            r["line"] = strip_ansi(r["line"])
+    if collapse:
+        rows = collapse_repeats(rows)
+
+    def _cut(line: str) -> str:
+        line = line.rstrip("\n")
+        return line if not max_line or len(line) <= max_line else line[:max_line] + "…"
+
+    if output == _Out.json:
+        print(_json.dumps({
+            "query": q, "since": since, "until": until, "limit": limit,
+            "fetched": fetched, "truncated_by_limit": fetched >= limit,
+            # labels listed once per stream; each line refers to its stream tag
+            "streams": {_stream_tag(r["labels"]): r["labels"] for r in rows},
+            "lines": [
+                {"ts": r["ts"], "stream": _stream_tag(r["labels"]), "line": _cut(r["line"]),
+                 **({"repeat": r["repeat"], "last_ts": r["last_ts"]} if r.get("repeat") else {})}
+                for r in rows
+            ],
+        }, indent=2))
+        return
+    for r in rows:
+        rep_s = f"  [×{r['repeat']} until {r['last_ts'][11:19]}]" if r.get("repeat") else ""
+        print(f"{r['ts'][:19]} {_stream_tag(r['labels'])} | {_cut(r['line'])}{rep_s}")
+    note = f" (hit -n {limit}; older lines dropped)" if fetched >= limit else ""
+    shown = f", {len(rows)} after collapse" if len(rows) != fetched else ""
+    err.print(f"[dim]{fetched} line(s){shown}{note} · {since} · {q}[/]", highlight=False)
+    if not rows:
+        raise typer.Exit(3)
+
+
+@logs_app.command("labels")
+def logs_labels(
+    name: str = typer.Argument(
+        None, help="Label to list values for (host, container, job, unit…). Omit for label names."),
+    since: str = typer.Option("24h", "--since"),
+    output: _Out = typer.Option(_Out.table, "-o", help="table | json"),
+) -> None:
+    """What can I filter on? Label names, or the values seen for one label."""
+    from lib.loki import label_values, parse_duration
+    cfg = _load()
+    vals = label_values(_loki_cfg(cfg), name, parse_duration(since))
+    if output == _Out.json:
+        print(_json.dumps(vals))
+    else:
+        print("\n".join(vals))
+
+
 # ── pihole ────────────────────────────────────────────────────────────────────
 
 pihole_app = typer.Typer(

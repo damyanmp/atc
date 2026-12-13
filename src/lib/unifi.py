@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
+import time
 from pathlib import Path
 
 import httpx
@@ -919,3 +920,122 @@ def print_firewall_policy_summary(
         print(f"    {z.name:<30} {net_count} network(s)")
 
     print()
+
+
+# ── Read-only summaries for agent/scripting use (`atc unifi vpn|client`) ──────
+#
+# Both replace inline scripts that kept getting rewritten in chat sessions.
+# They return plain dicts with secrets stripped: WireGuard keys are reduced to
+# a fingerprint, and the x_* fields on networkconf (private keys, PSKs) are
+# never copied out.
+
+def key_fingerprint(key: str | None) -> str:
+    """Short, non-reversible-enough display form of a WireGuard public key."""
+    if not key:
+        return ""
+    return f"{key[:6]}…{key[-4:]}" if len(key) > 12 else key
+
+
+def summarize_vpn(networkconf: list[dict], peers_by_net: dict[str, list[dict]],
+                  connections: list[dict], health: dict | None) -> dict:
+    servers = []
+    for n in networkconf:
+        if n.get("vpn_type") != "wireguard-server":
+            continue
+        peers = [
+            {
+                "name": u.get("name", ""),
+                "interface_ip": u.get("interface_ip", ""),
+                "allowed_ips": u.get("allowed_ips") or [],
+                "key_fp": key_fingerprint(u.get("public_key")),
+                "public_key": u.get("public_key", ""),  # public by definition
+            }
+            for u in peers_by_net.get(n.get("_id", ""), [])
+        ]
+        servers.append({
+            "id": n.get("_id", ""),
+            "name": n.get("name", ""),
+            "enabled": bool(n.get("enabled")),
+            "port": n.get("local_port"),
+            "subnet": n.get("ip_subnet", ""),
+            "interface": n.get("wireguard_interface", ""),
+            "server_key_fp": key_fingerprint(n.get("wireguard_public_key")),
+            "peers": peers,
+        })
+    h = health or {}
+    return {
+        "servers": servers,
+        "active_connections": connections,
+        "remote_users_active": h.get("remote_user_num_active"),
+        "remote_users_inactive": h.get("remote_user_num_inactive"),
+        "status": h.get("status"),
+    }
+
+
+def match_peer(vpn: dict, key_or_name: str) -> list[dict]:
+    """Peers whose public key starts with / equals the arg, or whose name contains it."""
+    q = key_or_name.strip()
+    out = []
+    for srv in vpn.get("servers", []):
+        for p in srv["peers"]:
+            if (q and p["public_key"].startswith(q)) or q.lower() in p["name"].lower():
+                out.append({**p, "server": srv["name"]})
+    return out
+
+
+def fetch_vpn_status(cfg: UniFiConfig, site: str = "default") -> dict:
+    """WireGuard server(s), registered peers, live connections, health counters."""
+    nets = _get(cfg, f"/api/s/{site}/rest/networkconf").get("data", [])
+    peers: dict[str, list[dict]] = {}
+    for n in nets:
+        if n.get("vpn_type") == "wireguard-server" and n.get("_id"):
+            r = _get(cfg, f"/v2/api/site/{site}/wireguard/{n['_id']}/users")
+            peers[n["_id"]] = r if isinstance(r, list) else r.get("data", [])
+    conns = _get(cfg, f"/v2/api/site/{site}/vpn/connections")
+    conns = conns.get("connections", []) if isinstance(conns, dict) else (conns or [])
+    health = next((x for x in _get(cfg, f"/api/s/{site}/stat/health").get("data", [])
+                   if x.get("subsystem") == "vpn"), None)
+    return summarize_vpn(nets, peers, conns, health)
+
+
+_CLIENT_FIELDS = ("name", "hostname", "mac", "ip", "network", "is_wired", "essid",
+                  "oui", "os_name", "dev_vendor", "last_uplink_name", "ap_mac", "radio_proto",
+                  "channel", "signal", "rssi", "satisfaction", "tx_rate", "rx_rate",
+                  "uptime", "first_seen", "last_seen", "use_fixedip", "fixed_ip", "blocked", "noted")
+
+
+def summarize_client(raw: dict, online: bool, now: float | None = None) -> dict:
+    now = time.time() if now is None else now
+    d = {k: raw.get(k) for k in _CLIENT_FIELDS if raw.get(k) not in (None, "")}
+    d["online"] = online
+    if raw.get("last_seen"):
+        d["last_seen_ago_s"] = max(0, int(now - int(raw["last_seen"])))
+    if not online and not d.get("ip") and raw.get("last_ip"):
+        d["last_ip"] = raw["last_ip"]
+    return d
+
+
+def client_matches(raw: dict, query: str) -> bool:
+    q = query.strip().lower()
+    if not q:
+        return False
+    hay = [raw.get(k) or "" for k in ("name", "hostname", "mac", "ip", "last_ip", "oui")]
+    return any(q in str(h).lower() for h in hay)
+
+
+def find_clients(cfg: UniFiConfig, query: str, site: str = "default",
+                 include_offline: bool = False) -> list[dict]:
+    """Clients matching name/hostname/MAC/IP/vendor substring. Online first."""
+    online = _get(cfg, f"/api/s/{site}/stat/sta").get("data", [])
+    seen = set()
+    out = []
+    for c in online:
+        if client_matches(c, query):
+            out.append(summarize_client(c, True))
+            seen.add(c.get("mac"))
+    if include_offline:
+        for c in _get(cfg, f"/api/s/{site}/rest/user").get("data", []):
+            if c.get("mac") not in seen and client_matches(c, query):
+                out.append(summarize_client(c, False))
+    out.sort(key=lambda d: (not d["online"], d.get("last_seen_ago_s", 0)))
+    return out
