@@ -494,3 +494,75 @@ class TestKeyringBackendStatus:
 
         assert status["upgrade_available"] is False
         assert status["plaintext_has_secrets"] is False
+        assert status["init_available"] is True
+
+
+class TestEncryptedKeyringInit:
+    """encrypted_keyring_init(): fresh headless installs get the encrypted
+    store before the first secret is written. Real keyring backends against
+    tmp_path; keyring's global backend is restored by monkeypatch."""
+
+    def _setup(self, tmp_path, monkeypatch, plaintext_entries=None):
+        import config as config_module
+        import keyring.core
+        from keyrings.alt.file import PlaintextKeyring
+
+        old_path = tmp_path / ".local/share/python_keyring/keyring_pass.cfg"
+        old_path.parent.mkdir(parents=True, exist_ok=True)
+        plaintext = PlaintextKeyring()
+        plaintext.file_path = str(old_path)
+        for k, v in (plaintext_entries or {}).items():
+            plaintext.set_password("atc", k, v)
+        if plaintext_entries:
+            plaintext.set_password("atc", "__index__", ",".join(sorted(plaintext_entries)))
+
+        new_path = tmp_path / "crypt" / "keyring_crypt.cfg"
+        pw_path = tmp_path / "pw" / "keyring.key"
+        monkeypatch.setattr(keyring.core, "_keyring_backend", plaintext)
+        monkeypatch.setattr(config_module.Path, "home", lambda: tmp_path)
+        monkeypatch.setattr(config_module, "_ENCRYPTED_KEYRING_FILE", new_path)
+        monkeypatch.setattr(config_module, "_ENCRYPTED_KEYRING_PASSWORD_FILE", pw_path)
+        return config_module, new_path, pw_path, old_path
+
+    def test_creates_store_and_switches_backend(self, tmp_path, monkeypatch):
+        import keyring
+
+        config_module, new_path, pw_path, _ = self._setup(tmp_path, monkeypatch)
+        assert config_module.encrypted_keyring_init() == "created"
+        assert new_path.exists() and pw_path.exists()
+        assert oct(pw_path.stat().st_mode & 0o777) == "0o600"
+        assert oct(new_path.stat().st_mode & 0o777) == "0o600"
+        assert type(keyring.get_keyring()).__name__ == "FastCryptFileKeyring"
+        assert config_module.keyring_backend_status()["encrypted"] is True
+
+    def test_first_secret_never_touches_plaintext(self, tmp_path, monkeypatch):
+        config_module, new_path, _, old_path = self._setup(tmp_path, monkeypatch)
+        config_module.secret_set("demo-key", "plaintoken")
+        assert config_module.secrets_list() == ["demo-key"]
+        assert "plaintoken" not in new_path.read_text()
+        assert not old_path.exists() or "demo-key" not in old_path.read_text()
+
+    def test_second_call_reports_exists(self, tmp_path, monkeypatch):
+        config_module, *_ = self._setup(tmp_path, monkeypatch)
+        assert config_module.encrypted_keyring_init() == "created"
+        assert config_module.encrypted_keyring_init() == "exists"
+
+    def test_skips_when_plaintext_already_has_secrets(self, tmp_path, monkeypatch):
+        config_module, new_path, pw_path, _ = self._setup(
+            tmp_path, monkeypatch, plaintext_entries={"secret-a": "value-a"})
+        assert config_module.encrypted_keyring_init() == "skipped"
+        assert not new_path.exists() and not pw_path.exists()
+
+    def test_skips_when_os_keychain_active(self, tmp_path, monkeypatch):
+        import keyring.core
+        from keyring.backends.fail import Keyring as FailKeyring
+
+        config_module, new_path, pw_path, _ = self._setup(tmp_path, monkeypatch)
+
+        class FakeOSKeychain(FailKeyring):  # stands in for macOS Keychain / Secret Service
+            pass
+
+        monkeypatch.setattr(keyring.core, "_keyring_backend", FakeOSKeychain())
+        assert config_module.encrypted_keyring_init() == "skipped"
+        assert not new_path.exists() and not pw_path.exists()
+

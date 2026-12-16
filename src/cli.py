@@ -29,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).parent / "lib"))
 from config import (
     Config, load_config, default_config_path,
     secret_set, secret_delete, secret_verify, secret_repair, secrets_scan_config, secrets_list,
-    secrets_migrate_encryption, keyring_backend_status,
+    secrets_migrate_encryption, keyring_backend_status, encrypted_keyring_init,
     secret_is_local_only, secret_set_local_only,
     save_guest_user, save_guest_update_cmd, remove_guest_update_cmd,
     KEYCHAIN_SERVICE,
@@ -682,13 +682,17 @@ def _run_keyring_hardening_step() -> None:
         console.print(f"[dim]Keyring: {status['backend']} (encrypted) — good.[/]\n")
         return
 
+    if status["init_available"]:
+        # Plaintext fallback with nothing stored yet: create the encrypted
+        # store now so the secrets this wizard is about to ask for never
+        # touch the plaintext file. Nothing to lose, so no question asked.
+        if encrypted_keyring_init() == "created":
+            console.print("[dim]Keyring: no OS keychain — created atc's AES-256 encrypted "
+                          "keyring; secrets you enter are stored encrypted.[/]\n")
+            return
+
     if not status["upgrade_available"]:
-        # Plaintext fallback with nothing stored yet — nothing to migrate,
-        # nothing to warn about (there's no secret in danger).
-        console.print(
-            "[dim]Keyring: keyrings.alt.file.PlaintextKeyring (base64, not encrypted). "
-            "No secrets stored yet, so nothing to migrate.[/]\n"
-        )
+        console.print(f"[dim]Keyring: {status['backend']}.[/]\n")
         return
 
     console.rule("[bold]Secrets storage[/]", style="cyan", align="left")
@@ -2479,7 +2483,11 @@ def secrets_migrate_encryption_cmd() -> None:
         console.print("[dim]Old plaintext backend was not touched. Investigate before retrying.[/]")
         raise typer.Exit(1)
     if count == 0:
-        console.print("[dim]Nothing to migrate (no old plaintext keyring found, or it's empty).[/]")
+        if encrypted_keyring_init() == "created":
+            console.print("[green]✓[/] No secrets yet — created an empty AES-256 encrypted keyring; "
+                          "new secrets go straight into it.")
+        else:
+            console.print("[dim]Nothing to migrate (no old plaintext keyring found, or it's empty).[/]")
         return
     console.print(f"[green]✓[/] Migrated and verified {count} entries to an AES-256 encrypted keyring.")
     console.print("[dim]Old plaintext file left untouched as a fallback.[/]")
@@ -2633,6 +2641,8 @@ def import_cmd(
     if not yes and not Confirm.ask("Apply?"):
         raise typer.Exit(0)
 
+    if encrypted_keyring_init() == "created":
+        console.print("[dim]No OS keychain — created atc's AES-256 encrypted keyring for these secrets.[/]")
     r = bn.apply(b, keyring, KEYCHAIN_SERVICE, config_dir, overwrite=overwrite)
     if r.verify_failed:
         console.print(f"[red]✗ Read-back failed for:[/] {', '.join(r.verify_failed)}")

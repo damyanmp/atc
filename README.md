@@ -33,7 +33,7 @@ curl -fsSL https://raw.githubusercontent.com/damyanmp/atc/main/install.sh | bash
 This clones the repo to `~/repos/atc` (override with `ATC_DIR`), installs
 [uv](https://astral.sh/uv/) if missing, builds the venv (pinned to Python
 3.12 on first install, override with `ATC_PYTHON`), links `atc` into `~/bin`,
-configures the keyring fallback on headless Linux (step 4 below), then offers
+sets up an encrypted secrets store on headless Linux (step 4 below), then offers
 `atc init` (fresh setup) or `atc import <file>` (moving from another machine).
 Safe to re-run; from an existing checkout, run `./install.sh` instead.
 
@@ -83,11 +83,14 @@ Manual install, step by step:
    backend error — this step (plus the `keyrings.alt` dependency already
    declared in `pyproject.toml`) is what fixes it.
 
-   **This plaintext fallback is base64-encoded, not encrypted** — anyone who
-   can read the file (or a stolen backup/disk copy of it) can decode every
-   secret trivially. If that headless box has no OS Secret Service daemon
-   available (the common case), upgrade to a real AES-256-GCM encrypted
-   backend instead:
+   **The plaintext fallback is base64-encoded, not encrypted**, so atc never
+   stores secrets in it on a fresh box: before the first secret is written
+   (by `atc init`, `atc import`, `atc secrets set` or `atc auth set-pin`),
+   atc creates its own AES-256 encrypted backend, empty, and uses that
+   instead. `install.sh` does this up front. The fallback only has to exist
+   so `keyring` doesn't prompt.
+
+   Already have secrets in the plaintext file (an older install)? Move them:
    ```bash
    atc secrets migrate-encryption
    ```
@@ -124,10 +127,11 @@ Manual install, step by step:
    cd ~/repos/atc
    atc init
    ```
-   This launches an interactive wizard. First, if you're on a headless
-   Linux box still using the plaintext keyring fallback, it walks you
-   through the same encrypted-backend upgrade described in step 4 above —
-   explains what's happening and why, then asks a single yes/no question.
+   This launches an interactive wizard. First, on a headless Linux box
+   with no OS keychain, it makes sure secrets go to the encrypted backend
+   from step 4: created silently on a fresh box, or — if older secrets are
+   still in the plaintext file — it explains the migration and asks a single
+   yes/no question.
    Skip it once and it's still one `atc secrets migrate-encryption` away
    any time later. Already encrypted (or on macOS/GNOME-Keyring/KWallet)?
    It's a silent one-line confirmation and moves straight on.

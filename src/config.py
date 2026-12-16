@@ -992,11 +992,20 @@ def _index_remove(key: str) -> None:
     keyring.set_password(KEYCHAIN_SERVICE, index_key, ",".join(sorted(keys)))
 
 
+def _maybe_init_encrypted_keyring() -> None:
+    """Before the first write on a box with no OS keychain, create atc's
+    encrypted store so nothing is ever written to the plaintext fallback.
+    Cheap no-op unless the plaintext fallback is the active backend."""
+    if type(keyring.get_keyring()).__name__ == "PlaintextKeyring":
+        encrypted_keyring_init()
+
+
 def secret_set(key: str, value: str, local_only: bool | None = None) -> None:
     """Store a secret. If local_only is given, sets/updates the local-only
     flag for this key; if None, leaves any existing flag untouched (defaults
     to not-local-only for brand-new keys).
     """
+    _maybe_init_encrypted_keyring()
     keyring.set_password(KEYCHAIN_SERVICE, key, value)
     _index_add(key)
     if local_only is not None:
@@ -1107,8 +1116,58 @@ def keyring_backend_status() -> dict:
         "backend": backend_name,
         "encrypted": is_our_encrypted_backend or not is_plaintext_fallback,
         "upgrade_available": is_plaintext_fallback and not is_our_encrypted_backend and plaintext_has_secrets,
+        # Fresh headless install: nothing to migrate, but the encrypted store
+        # can be created empty so the first secret is never written in plaintext.
+        "init_available": is_plaintext_fallback and not is_our_encrypted_backend and not plaintext_has_secrets,
         "plaintext_has_secrets": plaintext_has_secrets,
     }
+
+
+def _ensure_master_password() -> str:
+    """Read atc's keyring master password, generating it (0600) if missing."""
+    import os
+    import secrets as _secrets
+    import stat
+
+    _ENCRYPTED_KEYRING_PASSWORD_FILE.parent.mkdir(parents=True, exist_ok=True)
+    if _ENCRYPTED_KEYRING_PASSWORD_FILE.exists():
+        return _ENCRYPTED_KEYRING_PASSWORD_FILE.read_text().strip()
+    master_password = _secrets.token_urlsafe(48)
+    _ENCRYPTED_KEYRING_PASSWORD_FILE.write_text(master_password + "\n")
+    os.chmod(_ENCRYPTED_KEYRING_PASSWORD_FILE, stat.S_IRUSR | stat.S_IWUSR)
+    return master_password
+
+
+def encrypted_keyring_init() -> str:
+    """Create atc's AES-256 encrypted keyring, empty, and switch to it.
+
+    For fresh installs on boxes with no OS keychain: secrets are encrypted
+    from the very first write instead of landing in the plaintext fallback
+    and needing `migrate-encryption` later.
+
+    Returns "created", "exists" (already set up), or "skipped" — refuses when
+    a real OS keychain is active (creating the files would silently override
+    it, since their presence alone switches backends) or when the plaintext
+    fallback already holds secrets (that's migrate-encryption's job).
+    """
+    import os
+    import stat
+
+    if _ENCRYPTED_KEYRING_FILE.exists() and _ENCRYPTED_KEYRING_PASSWORD_FILE.exists():
+        return "exists"
+    status = keyring_backend_status()
+    if not status["init_available"]:
+        return "skipped"
+
+    master_password = _ensure_master_password()
+    _ENCRYPTED_KEYRING_FILE.parent.mkdir(parents=True, exist_ok=True)
+    backend = _fast_cryptfile_keyring_class()()
+    backend.file_path = str(_ENCRYPTED_KEYRING_FILE)
+    backend.keyring_key = master_password
+    backend.set_password(KEYCHAIN_SERVICE, "__index__", "")  # materialise the file
+    os.chmod(_ENCRYPTED_KEYRING_FILE, stat.S_IRUSR | stat.S_IWUSR)
+    keyring.set_keyring(backend)
+    return "created"
 
 
 def secrets_migrate_encryption() -> tuple[int, list[str]]:
@@ -1126,7 +1185,6 @@ def secrets_migrate_encryption() -> tuple[int, list[str]]:
     full success.
     """
     import os
-    import secrets as _secrets
     import stat
 
     old_path = Path.home() / ".local/share/python_keyring/keyring_pass.cfg"
@@ -1152,14 +1210,7 @@ def secrets_migrate_encryption() -> tuple[int, list[str]]:
         return 0, []
 
     _ENCRYPTED_KEYRING_FILE.parent.mkdir(parents=True, exist_ok=True)
-    _ENCRYPTED_KEYRING_PASSWORD_FILE.parent.mkdir(parents=True, exist_ok=True)
-
-    if _ENCRYPTED_KEYRING_PASSWORD_FILE.exists():
-        master_password = _ENCRYPTED_KEYRING_PASSWORD_FILE.read_text().strip()
-    else:
-        master_password = _secrets.token_urlsafe(48)
-        _ENCRYPTED_KEYRING_PASSWORD_FILE.write_text(master_password + "\n")
-        os.chmod(_ENCRYPTED_KEYRING_PASSWORD_FILE, stat.S_IRUSR | stat.S_IWUSR)
+    master_password = _ensure_master_password()
 
     CryptFileKeyring = _fast_cryptfile_keyring_class()
 

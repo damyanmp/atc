@@ -106,8 +106,9 @@ def cmd_set_pin() -> None:
     if pin != confirm:
         print("PINs do not match.")
         sys.exit(1)
+    from config import _index_add, _maybe_init_encrypted_keyring
+    _maybe_init_encrypted_keyring()
     _kr().set_password(_KEYCHAIN_SERVICE, _PIN_KEY, pin)
-    from config import _index_add
     _index_add(_PIN_KEY)
     # Invalidate any existing session so the new PIN takes effect immediately.
     _session_file().unlink(missing_ok=True)

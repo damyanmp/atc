@@ -86,8 +86,8 @@ esac
 # ── 4. Keyring backend (headless Linux only) ─────────────────────────────────
 # Without an OS keychain (macOS Keychain, Secret Service, KWallet) keyring falls
 # through to keyrings.cryptfile, which prompts for a password on every run.
-# Point it at the file fallback instead; `atc init` then offers to upgrade that
-# to atc's encrypted backend.
+# Point keyring at the file fallback (so nothing prompts), then create atc's
+# AES-256 encrypted store right away so no secret is ever written in plaintext.
 say "Checking keyring backend"
 RC="${XDG_CONFIG_HOME:-$HOME/.config}/python_keyring/keyringrc.cfg"
 BACKEND="$(cd "$ATC_DIR" && uv run --project "$ATC_DIR" --quiet python -c '
@@ -105,8 +105,17 @@ case "$BACKEND" in
         else
             mkdir -p "$(dirname "$RC")"
             printf '[backend]\ndefault-keyring=keyrings.alt.file.PlaintextKeyring\n' > "$RC"
-            ok "no OS keychain — wrote $RC (file fallback; atc init offers encryption)"
-        fi ;;
+            ok "no OS keychain — wrote $RC"
+        fi
+        ENC="$(cd "$ATC_DIR" && env -u PYTHONPATH uv run --project "$ATC_DIR" --quiet python -c \
+            'import sys; sys.path[:0] = ["src"]; import config; print(config.encrypted_keyring_init())' \
+            2>/dev/null || echo failed)"
+        case "$ENC" in
+            created) ok "created encrypted keyring (AES-256, key in ~/.config/atc/keyring.key, 0600)" ;;
+            exists)  ok "encrypted keyring already set up" ;;
+            skipped) warn "plaintext keyring already holds secrets — run 'atc secrets migrate-encryption'" ;;
+            *)       warn "couldn't create encrypted keyring — run 'atc secrets migrate-encryption' later" ;;
+        esac ;;
     *) warn "couldn't detect keyring backend — see README step 4 if secrets fail" ;;
 esac
 
