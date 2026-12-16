@@ -24,10 +24,30 @@ mixed Proxmox/Docker/service-stack setup.
 
 ## Install
 
+Quick install (macOS / Linux):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/damyanmp/atc/main/install.sh | bash
+```
+
+This clones the repo to `~/repos/atc` (override with `ATC_DIR`), installs
+[uv](https://astral.sh/uv/) if missing, builds the venv (pinned to Python
+3.12 on first install, override with `ATC_PYTHON`), links `atc` into `~/bin`,
+configures the keyring fallback on headless Linux (step 4 below), then offers
+`atc init` (fresh setup) or `atc import <file>` (moving from another machine).
+Safe to re-run; from an existing checkout, run `./install.sh` instead.
+
+To remove: `./uninstall.sh` from the checkout. It asks before each step
+(symlink, keychain secrets, encrypted keyring, `~/.config/atc`, the checkout)
+and defaults to keeping data; `--all` removes everything. Run `atc export`
+first if you want the secrets elsewhere.
+
+Manual install, step by step:
+
 1. **Clone the repo** somewhere stable (moving it later means re-linking the
    symlink in step 3):
    ```bash
-   git clone git@github.com:damyanmp/atc.git ~/repos/atc
+   git clone https://github.com/damyanmp/atc.git ~/repos/atc
    ```
 
 2. **Install [uv](https://astral.sh/uv/)** if you don't have it — the `atc`
@@ -96,7 +116,10 @@ mixed Proxmox/Docker/service-stack setup.
    nothing, so `atc` uses much cheaper KDF params (~40ms/lookup) instead.
    Commands touching multiple secrets run in ~1-2s, not ~9s.
 
-5. **Create your config**:
+5. **Create your config** — or, if `atc` already runs on another machine,
+   skip this step: run `atc export` there and `atc import <file>` here to
+   bring over every secret and config file (see
+   [Moving to a new machine](#moving-to-a-new-machine)).
    ```bash
    cd ~/repos/atc
    atc init
@@ -476,10 +499,10 @@ A few standalone utilities live at the repo root, separate from the main
   `atc update`, keyed by guest hostname (e.g. `pihole: pihole updatePihole
   --unattended`). Edit directly; not templated from `config.yaml.example`.
 
-Obsidian vault sync (`sync_vault.py`, `obsidian_decrypt.py`) and the
-Mac Keychain→host secret sync helper (`atc-sync-secrets.sh`) live in a
-separate private automation repo — they're homelab-specific automation,
-not part of the `atc` CLI itself.
+Obsidian vault sync (`sync_vault.py`, `obsidian_decrypt.py`) lives in a
+separate private automation repo — it's homelab-specific automation, not
+part of the `atc` CLI itself. To copy secrets and config between machines,
+use `atc export` / `atc import` (see [Moving to a new machine](#moving-to-a-new-machine)).
 
 ## License
 

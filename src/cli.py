@@ -691,7 +691,8 @@ def _run_keyring_hardening_step() -> None:
         )
         return
 
-    console.print("[bold]── Secrets storage ──[/]\n")
+    console.rule("[bold]Secrets storage[/]", style="cyan", align="left")
+    console.print()
     console.print(
         "  atc is currently storing secrets via a [yellow]plaintext, base64-encoded[/]\n"
         "  file — not real encryption. Anyone who can read that file (or a stolen\n"
@@ -768,20 +769,23 @@ def _prompt_field(f, instance_name: str = "") -> object:
     return raw
 
 
-def _run_section_wizard(spec) -> object:
-    """Prompt through one SectionSpec, returning a dict (scalar) or list[dict] (list section)."""
+def _run_section_wizard(spec, progress: str = "") -> object:
+    """Prompt through one SectionSpec, returning a dict (scalar) or list[dict] (list section).
+
+    `progress` is an optional "2/5"-style counter shown in the section header.
+    """
     from lib.config_sections import build_list_section, build_scalar_section
 
+    console.print()
+    counter = f"[dim]{progress}[/] " if progress else ""
+    console.rule(f"{counter}[bold cyan]{spec.title}[/]", style="cyan", align="left")
+    if spec.help:
+        console.print(f"[dim]{spec.help}[/]")
+
     if not spec.is_list:
-        console.print(f"\n[bold cyan]{spec.title}[/]")
-        if spec.help:
-            console.print(f"[dim]{spec.help}[/]")
         answers = {f.name: _prompt_field(f) for f in spec.fields}
         return build_scalar_section(spec, answers)
 
-    console.print(f"\n[bold cyan]{spec.title}[/]")
-    if spec.help:
-        console.print(f"[dim]{spec.help}[/]")
     instances: list[dict] = []
     while True:
         console.print(f"\n[bold]Instance #{len(instances) + 1}[/]")
@@ -796,6 +800,24 @@ def _run_section_wizard(spec) -> object:
         if not Confirm.ask("Add another instance?", default=False):
             break
     return build_list_section(spec, instances)
+
+
+def _print_init_banner(cfg_path: Path, exists: bool) -> None:
+    """8-bit tower banner + where the config is going. Banner is skipped on
+    no-colour or too-narrow terminals, where half-block art turns to noise."""
+    from lib import banner
+
+    console.print()
+    if console.color_system and console.width >= banner.WIDTH:
+        console.print(banner.render())
+        console.print()
+    console.print("[bold yellow]atc init[/]  [dim]·  air traffic control for your homelab — Proxmox, Docker, media & more[/]")
+    state = "updating" if exists else "creating"
+    console.print(f"[dim]{state} {cfg_path}[/]")
+    if not exists:
+        console.print("[dim]Moving from another machine? Ctrl-C and run "
+                      "[/][cyan]atc import <file>[/][dim] instead.[/]")
+    console.print()
 
 
 @app.command("init")
@@ -826,12 +848,10 @@ def cmd_init(
     if cfg_path.exists():
         with open(cfg_path) as f:
             existing = _yaml.safe_load(f) or {}
-        console.print(f"[dim]Found existing config at {cfg_path}[/]")
-    else:
-        console.print(f"[dim]No config found — will create {cfg_path}[/]")
 
     # Non-interactive single-section mode
     if section:
+        console.print(f"[dim]{'Updating' if existing else 'Creating'} {cfg_path}[/]")
         spec = section_by_key(section)
         if spec is None:
             console.print(f"[red]Unknown section '{section}'.[/] Run 'atc init' with no argument to see the menu.")
@@ -844,21 +864,30 @@ def cmd_init(
         return
 
     # Interactive menu mode
+    _print_init_banner(cfg_path, cfg_path.exists())
     _run_keyring_hardening_step()
 
-    console.print("[bold]atc init[/] — select which integrations to configure.\n")
+    console.rule("[bold]Integrations[/]", style="cyan", align="left")
     console.print("[dim]Proxmox is required for atc to run at all; everything else is optional.[/]\n")
 
+    menu = Table(box=box.SIMPLE_HEAD, show_header=True, header_style="dim", pad_edge=False)
+    menu.add_column("#", justify="right", style="bold yellow")
+    menu.add_column("Integration", min_width=24)
+    menu.add_column("Status")
     choices: list[tuple] = []  # (index, spec, already_configured)
+    configured = 0
     for i, spec in enumerate(SECTIONS, start=1):
         already = spec.key in existing
-        marker = "[green]✓ configured[/]" if already else "[dim]not configured[/]"
-        req = " [red](required)[/]" if spec.required_for_core else ""
-        console.print(f"  {i:2d}. {spec.title}{req}  {marker}")
+        configured += already
+        marker = "[green]● configured[/]" if already else "[dim]○ not set[/]"
+        req = " [red]required[/]" if spec.required_for_core else ""
+        menu.add_row(str(i), f"{spec.title}{req}", marker)
         choices.append((i, spec, already))
+    console.print(menu)
+    console.print(f"[dim]{configured}/{len(SECTIONS)} configured.[/]")
 
     console.print(
-        "\n[dim]Enter numbers separated by commas (e.g. 1,3,7), 'all', or 'q' to quit.[/]"
+        "[dim]Enter numbers separated by commas (e.g. 1,3,7), 'all', or 'q' to quit.[/]"
     )
     raw = Prompt.ask("Sections to configure")
     if raw.strip().lower() in ("q", "quit", ""):
@@ -883,15 +912,20 @@ def cmd_init(
         raise typer.Exit(0)
 
     updates: dict = {}
-    for spec in selected:
-        updates[spec.key] = _run_section_wizard(spec)
+    for n, spec in enumerate(selected, start=1):
+        updates[spec.key] = _run_section_wizard(spec, progress=f"{n}/{len(selected)}")
 
     merged = merge_config(existing, updates)
     with open(cfg_path, "w") as f:
         _yaml.dump(merged, f, sort_keys=False, default_flow_style=False)
 
-    console.print(f"\n[green]✓[/] Configured {len(selected)} section(s) → {cfg_path}")
-    console.print("[dim]Run 'atc get hosts' to verify.[/]")
+    console.print()
+    console.rule("[bold green]Cleared for takeoff[/]", style="green", align="left")
+    console.print(f"[green]✓[/] Configured {len(selected)} section(s): "
+                  f"{', '.join(s.title for s in selected)}")
+    console.print(f"[dim]  → {cfg_path}[/]")
+    console.print("[dim]Next: [/][cyan]atc get hosts[/][dim] to verify, [/][cyan]atc acars[/]"
+                  "[dim] for the alert digest.[/]")
 
 
 # ── get ───────────────────────────────────────────────────────────────────────

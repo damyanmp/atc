@@ -8,6 +8,17 @@ track breaking config/CLI changes.
 ## [Unreleased]
 
 ### Added
+- `install.sh` — one-line installer (`curl … | bash`) or `./install.sh` from
+  a checkout: clones/updates, installs uv, builds the venv on Python 3.12,
+  links `~/bin/atc`, sets the keyring file fallback on headless Linux, then
+  offers `atc init` / `atc import`. Idempotent.
+- `uninstall.sh` — reverses the install step by step (symlink, keychain
+  secrets incl. leftover plaintext copies, encrypted keyring, config dir,
+  checkout). Asks per step, defaults to keeping data; `--all` skips prompts.
+- `atc init` opens with an 8-bit banner (control tower on a server rack,
+  terminal prompt), step headings, an integration status table, and a
+  closing summary. Banner is skipped on no-colour or <71-column terminals.
+
 - `atc logs` — fetch Loki logs in one call: `--host/-H` (case-insensitive),
   `--container/-c` (substring), `--job/-j`, `--label k=v`, `--grep/-g` /
   `--exclude/-x` (literal, or RE2 with `-E`), `--since/--until` (`15m`, `2h`,
@@ -31,6 +42,8 @@ track breaking config/CLI changes.
   every value back. No plaintext mode.
 
 ### Fixed
+- README clone URL is HTTPS (SSH failed on machines without a GitHub key);
+  secrets-sharing docs point at `atc export` / `atc import`.
 - `atc docker logs --since` (and `atc blackbox`'s per-container log window) now actually limit by time. The seconds value was passed straight to Docker's `since`, which is an absolute Unix timestamp, so `--since 7200` meant "since 1970" and every call fetched the container's full history, limited only by `--tail`. A large `-n` on a noisy container could exhaust host memory. Log text is also printed without Rich markup parsing, so lines like `[AF_INET]` show as-is.
 - `atc update nodes`/`hosts` now flag a pending reboot on Proxmox VE and plain Debian. The check used to rely only on Ubuntu's `/var/run/reboot-required`, which Debian-based Proxmox never writes, so nodes running an old kernel with a newer one installed showed "no reboot". It now also compares `uname -r` with the newest `/boot/vmlinuz-*` and prints the reason (e.g. `kernel 7.0.0-3-pve running, 7.0.14-29-pve installed`).
 
