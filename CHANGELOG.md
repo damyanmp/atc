@@ -7,6 +7,8 @@ track breaking config/CLI changes.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-16
+
 ### Added
 - `install.sh` — one-line installer (`curl … | bash`) or `./install.sh` from
   a checkout: clones/updates, installs uv, builds the venv on Python 3.12,
