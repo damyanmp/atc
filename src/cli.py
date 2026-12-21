@@ -1522,6 +1522,196 @@ def cmd_restart(
     _power_action(selector, label, yes, "running", "restart", restart_guest)
 
 
+# ── reboot (rolling node reboots) ─────────────────────────────────────────────
+
+reboot_app = typer.Typer(
+    help="Rolling reboots of Proxmox nodes, one at a time",
+    no_args_is_help=True,
+    rich_markup_mode="rich",
+)
+app.add_typer(reboot_app, name="reboot")
+
+
+@reboot_app.command("nodes")
+def reboot_nodes(
+    order: list[str] = typer.Argument(
+        None, help="Nodes in reboot order, e.g. 'pve1 pve2 pve3' or 'pve1,pve2,pve3'. "
+                   "Omit to pick interactively."),
+    wait: str = typer.Option(
+        "10m", "--wait", "-w",
+        help="Settle time between nodes, after the previous node's guests are all back (e.g. 90s, 10m)"),
+    boot_timeout: str = typer.Option("20m", "--boot-timeout", help="Give up if a node is not back within this long"),
+    guest_timeout: str = typer.Option(
+        "15m", "--guest-timeout",
+        help="Give up if previously running guests aren't running again within this long"),
+    poll: str = typer.Option("15s", "--poll", help="Status poll interval"),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Show the plan and pre-flight checks, reboot nothing"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation"),
+) -> None:
+    """Reboot Proxmox nodes one at a time in the order you choose.
+
+    For each node: check quorum and that every other node is online, reboot it
+    through a [italic]different[/] node's API, wait until it is back, wait until
+    every guest that was running before is running again, then wait
+    [bold]--wait[/] before starting the next node. Any failure stops the rollout
+    and leaves the remaining nodes alone.
+
+    Uses the Proxmox API token (needs Sys.PowerMgmt); no SSH.
+
+    Examples:
+      [cyan]atc reboot nodes[/]                                  [dim]# pick order + wait interactively[/]
+      [cyan]atc reboot nodes pve1 pve2 pve3 -w 10m[/]
+      [cyan]atc reboot nodes pve2 --dry-run[/]
+    """
+    from lib.loki import parse_duration
+    from lib.node_reboot import (
+        ProxmoxNodeApi, RebootError, RebootPlan, api_host_for, fmt_secs,
+        resolve_order, run_rolling_reboot, split_order,
+    )
+    import socket
+
+    try:
+        settle_s, boot_s, guest_s, poll_s = (parse_duration(v) for v in (wait, boot_timeout, guest_timeout, poll))
+    except ValueError as e:
+        econsole.print(f"[red]{e}[/]")
+        raise typer.Exit(2) from None
+    if poll_s < 1:
+        econsole.print("[red]--poll must be at least 1s[/]")
+        raise typer.Exit(2)
+
+    cfg = _load()
+    with console.status("[bold]Fetching cluster state…[/]"):
+        cluster = asyncio.run(fetch_cluster_status(cfg.proxmox))
+    if len(cluster.nodes) == 1 and cluster.nodes[0].name == "cluster" and cluster.nodes[0].error:
+        econsole.print(f"[red]Proxmox API unreachable:[/] {cluster.nodes[0].error}")
+        raise typer.Exit(1)
+
+    known = [n.name for n in cluster.nodes]
+    online = {n.name for n in cluster.nodes if n.online}
+    running_by_node: dict[str, list[GuestInfo]] = {n: [] for n in known}
+    for g in cluster.guests:
+        if g.status == "running" and g.node in running_by_node:
+            running_by_node[g.node].append(g)
+
+    requested = split_order(order or [])
+    if not requested:
+        t = Table(box=box.SIMPLE_HEAD)
+        for col in ("Node", "Status", "Uptime", "Running guests"):
+            t.add_column(col)
+        for n in cluster.nodes:
+            t.add_row(n.name, "online" if n.online else "[red]offline[/]",
+                      fmt_secs(n.uptime) if n.online else "—", str(len(running_by_node[n.name])))
+        console.print(t)
+        default = ",".join(sorted(online))
+        if _interactive() and not yes:
+            requested = split_order([Prompt.ask("Reboot order (comma-separated)", default=default)])
+            wait_in = Prompt.ask("Wait between nodes", default=wait)
+            try:
+                settle_s = parse_duration(wait_in)
+            except ValueError as e:
+                econsole.print(f"[red]{e}[/]")
+                raise typer.Exit(2) from None
+        else:
+            econsole.print("[yellow]Give the nodes in order, e.g. [cyan]atc reboot nodes pve1 pve2 pve3[/].[/]")
+            raise typer.Exit(2)
+
+    try:
+        nodes = resolve_order(requested, known, online)
+    except RebootError as e:
+        econsole.print(f"[red]{e}[/]")
+        raise typer.Exit(2) from None
+
+    # The machine running atc may itself be a guest on one of these nodes.
+    me = socket.gethostname().split(".")[0].lower()
+    my_node = next((n for n in nodes for g in running_by_node[n] if g.name.lower() == me), None)
+    if my_node and my_node != nodes[-1]:
+        econsole.print(
+            f"[red]This machine ({me}) runs on {my_node}; rebooting it mid-rollout kills atc.[/] "
+            f"Put {my_node} last, or run from another machine."
+        )
+        raise typer.Exit(2)
+
+    pihole_names = {p.name.lower() for p in cfg.pihole_instances}
+    console.print("\n[bold]Rolling reboot plan[/]")
+    for i, n in enumerate(nodes, 1):
+        guests = running_by_node[n]
+        dns = [g.name for g in guests if "pihole" in g.name.lower() or "pihole" in _guest_tags(g)]
+        names = ", ".join(sorted(g.name for g in guests)) or "none"
+        console.print(f"  {i}. [cyan]{n}[/] — {len(guests)} running guest(s): [dim]{names}[/]")
+        if dns or n.lower() in pihole_names:
+            console.print("     [yellow]⚠ hosts a Pi-hole: clients using it lose DNS while it's down[/]")
+        if i < len(nodes):
+            console.print(f"     [dim]then wait for its guests + {fmt_secs(settle_s)} settle[/]")
+    if my_node:
+        console.print(f"  [yellow]⚠ {my_node} hosts this machine; atc stops reporting when it goes down.[/]")
+    console.print(
+        f"  [dim]timeouts: boot {fmt_secs(boot_s)}, guests {fmt_secs(guest_s)}; poll {fmt_secs(poll_s)}[/]"
+    )
+
+    def api_for(node: str) -> ProxmoxNodeApi:
+        host = api_host_for(node, [k for k in known if k in online], cfg.proxmox.host, cfg.ssh.node_host)
+        return ProxmoxNodeApi(cfg.proxmox, host)
+
+    if dry_run:
+        from lib.node_reboot import preflight
+        try:
+            preflight(api_for(nodes[0]), nodes[0], known)
+            console.print("\n[green]✓[/] Pre-flight OK (quorate, all nodes online). Dry run: nothing rebooted.")
+        except Exception as e:
+            console.print(f"\n[red]✗ Pre-flight failed:[/] {e}")
+            raise typer.Exit(1) from None
+        return
+
+    if not _confirm(f"\nReboot {len(nodes)} node(s) in this order?", yes):
+        raise typer.Exit(0)
+
+    status = console.status("")
+    status.start()
+
+    def on_event(node: str, kind: str, d: dict) -> None:
+        ts = datetime.now().strftime("%H:%M:%S")
+        if kind == "rebooting":
+            status.update(f"[bold]{node}[/]: reboot requested")
+            console.print(f"[dim]{ts}[/] ⟳ {node}: rebooting ({len(d['guests'])} guest(s) to bring back)")
+        elif kind == "boot_wait":
+            state = "booting" if not d["reachable"] else "shutting down"
+            status.update(f"[bold]{node}[/]: {state}… {fmt_secs(d['elapsed'])}")
+        elif kind == "booted":
+            console.print(f"[dim]{ts}[/] ↑ {node}: back after {fmt_secs(d['seconds'])}")
+        elif kind == "guest_wait":
+            miss = d["missing"]
+            status.update(f"[bold]{node}[/]: waiting for {len(miss)} guest(s): {', '.join(miss[:5])}"
+                          f"{'…' if len(miss) > 5 else ''} ({fmt_secs(d['elapsed'])})")
+        elif kind == "done":
+            console.print(f"[dim]{ts}[/] [green]✓[/] {node}: {d['guests']} guest(s) running "
+                          f"(+{fmt_secs(d['guests_s'])})")
+        elif kind == "settle":
+            status.update(f"Settling before [bold]{d['next']}[/]: {fmt_secs(d['left'])} left")
+
+    try:
+        results = run_rolling_reboot(
+            RebootPlan(nodes, settle_s, boot_s, guest_s, poll_s), known, api_for, on_event=on_event,
+        )
+    except KeyboardInterrupt:
+        status.stop()
+        econsole.print("\n[yellow]Interrupted. A reboot already requested keeps going; "
+                       "nodes not yet started were left alone. Check with [cyan]atc get nodes[/].[/]")
+        raise typer.Exit(130) from None
+    status.stop()
+
+    t = Table(title="Rolling reboot", box=box.SIMPLE_HEAD)
+    for col in ("Node", "Result", "Boot", "Guests", "Detail"):
+        t.add_column(col)
+    for r in results:
+        res = "[green]✓ done[/]" if r.ok else ("[dim]skipped[/]" if r.stage == "skipped" else f"[red]✗ {r.stage}[/]")
+        detail = r.detail + (f": {', '.join(r.missing_guests)}" if r.missing_guests else "")
+        t.add_row(r.node, res, fmt_secs(r.boot_s) if r.boot_s else "—",
+                  fmt_secs(r.guests_s) if r.ok or r.missing_guests else "—", detail)
+    console.print(t)
+    if not all(r.ok for r in results):
+        raise typer.Exit(1)
+
+
 # ── update ────────────────────────────────────────────────────────────────────
 
 update_app = typer.Typer(
@@ -1565,6 +1755,10 @@ def update_nodes(
         for n in matched
     ]
     _confirm_and_update(targets, cfg, yes, verbose=verbose)
+    console.print(
+        "\n[dim]Node reboots: one at a time, never overlapping — "
+        "[cyan]atc reboot nodes <order> --wait 10m[/][/]"
+    )
 
 
 @update_app.command("hosts")

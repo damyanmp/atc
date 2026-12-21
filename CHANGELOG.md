@@ -7,6 +7,21 @@ track breaking config/CLI changes.
 
 ## [Unreleased]
 
+### Added
+- `atc reboot nodes [ORDER...]` — rolling Proxmox node reboots, one node at a
+  time in the order you give (`pve1 pve2 pve3` or `pve1,pve2,pve3`;
+  omit to pick order and wait interactively). Per node: checks quorum and that
+  every other node is online, reboots through a *different* node's API, waits
+  for the node to come back, waits until every guest that was running is
+  running again, then waits `--wait` (default 10m) before the next node. Any
+  failure stops the rollout and leaves the rest alone. `--boot-timeout`,
+  `--guest-timeout`, `--poll`, `--dry-run`, `-y`. Refuses an order that would
+  reboot the machine running atc before the last step. Uses the API token
+  (needs `Sys.PowerMgmt`), no SSH. Overlapping node reboots send every guest
+  back to the network controller at once, and that burst can hang a UniFi
+  Network app.
+- `atc update nodes` ends with a hint to reboot nodes one at a time.
+
 ### Fixed
 - `atc unifi *` no longer dumps a Python traceback when the controller fails.
   A 502/503/504/401/403/404, a timeout or an unreachable console now prints a
