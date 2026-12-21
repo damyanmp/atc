@@ -92,6 +92,55 @@ def split_order(values: list[str]) -> list[str]:
     return [p for v in values for p in v.replace(",", " ").split() if p]
 
 
+def apply_edit(order: list[str], text: str, known: list[str], online: set[str]) -> list[str]:
+    """Apply a plan edit typed at the prompt; returns the new order.
+
+    Accepted forms:
+      `3 1 2` / `3,1,2`      full reorder by position (may drop entries)
+      `pve1 pve2`            full reorder by name (may drop entries)
+      `up N` / `down N`      move entry N one step
+      `mv N P`               move entry N to position P
+      `rm N`                 drop entry N
+      `add NAME`             append a node
+    Raises RebootError with a readable message on bad input.
+    """
+    parts = text.replace(",", " ").split()
+    if not parts:
+        return order
+    cmd, args = parts[0].lower(), parts[1:]
+
+    def pos(s: str, n: int | None = None) -> int:
+        n = len(order) if n is None else n
+        if not s.isdigit() or not 1 <= int(s) <= n:
+            raise RebootError(f"'{s}' is not a position 1..{n}")
+        return int(s) - 1
+
+    new = list(order)
+    if cmd in ("up", "u", "down", "d") and len(args) == 1:
+        i = pos(args[0])
+        j = i - 1 if cmd in ("up", "u") else i + 1
+        if 0 <= j < len(new):
+            new[i], new[j] = new[j], new[i]
+        return new
+    if cmd in ("mv", "move", "m") and len(args) == 2:
+        i, j = pos(args[0]), pos(args[1])
+        new.insert(j, new.pop(i))
+        return new
+    if cmd in ("rm", "remove", "del") and len(args) == 1:
+        new.pop(pos(args[0]))
+        if not new:
+            raise RebootError("can't remove the last node; quit instead")
+        return new
+    if cmd == "add" and args:
+        return resolve_order(new + args, known, online)
+    if all(p.isdigit() for p in parts):
+        idx = [pos(p) for p in parts]
+        if len(set(idx)) != len(idx):
+            raise RebootError("a position is listed twice")
+        return [order[i] for i in idx]
+    return resolve_order(parts, known, online)
+
+
 def api_host_for(target: str, nodes: list[str], cfg_host: str,
                  node_host: Callable[[str], str]) -> str:
     """API endpoint to use while `target` reboots: never the target itself."""
@@ -169,6 +218,13 @@ def preflight(api: NodeApi, node: str, all_nodes: list[str]) -> None:
         raise RebootError(f"node(s) offline: {', '.join(down)}; rebooting {node} now could lose quorum")
 
 
+NextHook = Callable[[str, list[str]], "list[str] | None"]
+"""(node just finished, remaining queue) -> new remaining queue, or None to stop.
+
+Called between nodes after the settle wait. May reorder or drop nodes but not
+add new ones (anything not in the remaining queue is ignored)."""
+
+
 def run_rolling_reboot(
     plan: RebootPlan,
     all_nodes: list[str],
@@ -177,10 +233,15 @@ def run_rolling_reboot(
     now: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
     on_event: Event = _noop,
+    before_next: NextHook | None = None,
 ) -> list[NodeResult]:
-    """Reboot plan.nodes in order. Stops at the first failure."""
+    """Reboot plan.nodes in order. Stops at the first failure or when
+    `before_next` returns None."""
     results: list[NodeResult] = []
-    for i, node in enumerate(plan.nodes):
+    queue = list(plan.nodes)
+    stopped_by_user = False
+    while queue:
+        node = queue.pop(0)
         api = api_for(node)
         try:
             preflight(api, node, all_nodes)
@@ -216,15 +277,26 @@ def run_rolling_reboot(
         results.append(NodeResult(node, True, "done", "", boot_s, guests_s))
         on_event(node, "done", {"boot_s": boot_s, "guests_s": guests_s, "guests": len(expected)})
 
-        if i < len(plan.nodes) - 1 and plan.settle_s > 0:
-            nxt = plan.nodes[i + 1]
+        if not queue:
+            break
+        if plan.settle_s > 0:
             end = now() + plan.settle_s
             while (left := end - now()) > 0:
-                on_event(node, "settle", {"left": left, "next": nxt})
+                on_event(node, "settle", {"left": left, "next": queue[0]})
                 sleep(min(plan.poll_s, left))
+        if before_next is not None:
+            new = before_next(node, list(queue))
+            if new is None:
+                stopped_by_user = True
+                break
+            allowed = set(queue)
+            dropped = [n for n in queue if n not in new]
+            queue = [n for n in dict.fromkeys(new) if n in allowed]
+            results += [NodeResult(n, False, "skipped", "removed from the plan") for n in dropped]
 
     done = {r.node for r in results}
-    results += [NodeResult(n, False, "skipped", "not rebooted") for n in plan.nodes if n not in done]
+    why = "stopped by user" if stopped_by_user else "not rebooted"
+    results += [NodeResult(n, False, "skipped", why) for n in plan.nodes if n not in done]
     return results
 
 

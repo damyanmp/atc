@@ -4,7 +4,7 @@ from __future__ import annotations
 import pytest
 
 from lib.node_reboot import (
-    RebootError, RebootPlan, api_host_for, fmt_secs, resolve_order,
+    RebootError, RebootPlan, api_host_for, apply_edit, fmt_secs, resolve_order,
     run_rolling_reboot, split_order, wait_for_boot,
 )
 
@@ -180,3 +180,164 @@ def test_wait_for_boot_ignores_old_uptime_before_node_goes_down():
 
     assert wait_for_boot(Slow(), "x", 0.0, 600, 15, clock.now, clock.sleep) is not None
     assert clock.t >= 120
+
+
+# ── plan editing ─────────────────────────────────────────────────────────────
+
+ORDER = ["pve1", "pve2", "pve3"]
+ALL = set(NODES)
+
+
+@pytest.mark.parametrize("text,want", [
+    ("", ORDER),
+    ("3 1 2", ["pve3", "pve1", "pve2"]),
+    ("3,1", ["pve3", "pve1"]),
+    ("pve2 pve1 pve3", ["pve2", "pve1", "pve3"]),
+    ("up 3", ["pve1", "pve3", "pve2"]),
+    ("down 1", ["pve2", "pve1", "pve3"]),
+    ("up 1", ORDER),
+    ("mv 3 1", ["pve3", "pve1", "pve2"]),
+    ("rm 2", ["pve1", "pve3"]),
+])
+def test_apply_edit(text, want):
+    assert apply_edit(ORDER, text, NODES, ALL) == want
+
+
+def test_apply_edit_add_and_errors():
+    assert apply_edit(["pve1"], "add pve3", NODES, ALL) == ["pve1", "pve3"]
+    for bad in ("9", "1 1", "mv 1 7", "nope", "add pve1"):
+        with pytest.raises(RebootError):
+            apply_edit(ORDER, bad, NODES, ALL)
+    with pytest.raises(RebootError, match="last node"):
+        apply_edit(["pve1"], "rm 1", NODES, ALL)
+
+
+# ── between-node hook ────────────────────────────────────────────────────────
+
+def test_before_next_called_between_nodes_only():
+    clock = Clock()
+    fc = FakeCluster(clock)
+    calls = []
+
+    def hook(done, remaining):
+        calls.append((done, remaining))
+        return remaining
+
+    run_rolling_reboot(RebootPlan(ORDER, settle_s=60), NODES, lambda n: fc,
+                       now=clock.now, sleep=clock.sleep, before_next=hook)
+    assert calls == [("pve1", ["pve2", "pve3"]), ("pve2", ["pve3"])]
+
+
+def test_before_next_can_reorder_and_drop():
+    clock = Clock()
+    fc = FakeCluster(clock)
+    res = run_rolling_reboot(
+        RebootPlan(["pve1", "pve2", "pve3"], settle_s=0), NODES, lambda n: fc,
+        now=clock.now, sleep=clock.sleep,
+        before_next=lambda done, rem: ["pve3"] if done == "pve1" else rem,
+    )
+    assert [n for n, _ in fc.reboots] == ["pve1", "pve3"]
+    by = {r.node: r for r in res}
+    assert by["pve2"].stage == "skipped" and "removed" in by["pve2"].detail
+    assert by["pve3"].ok
+
+
+def test_before_next_ignores_added_nodes():
+    clock = Clock()
+    fc = FakeCluster(clock)
+    run_rolling_reboot(RebootPlan(["pve1", "pve2"], settle_s=0), NODES, lambda n: fc,
+                       now=clock.now, sleep=clock.sleep,
+                       before_next=lambda done, rem: ["pve3"] + rem)
+    assert [n for n, _ in fc.reboots] == ["pve1", "pve2"]
+
+
+def test_before_next_none_stops():
+    clock = Clock()
+    fc = FakeCluster(clock)
+    res = run_rolling_reboot(RebootPlan(ORDER, settle_s=0), NODES, lambda n: fc,
+                             now=clock.now, sleep=clock.sleep, before_next=lambda d, r: None)
+    assert [n for n, _ in fc.reboots] == ["pve1"]
+    assert [(r.node, r.stage, r.detail) for r in res[1:]] == [
+        ("pve2", "skipped", "stopped by user"), ("pve3", "skipped", "stopped by user")]
+
+
+def test_settle_happens_before_the_prompt():
+    clock = Clock()
+    fc = FakeCluster(clock)
+    seen = []
+    run_rolling_reboot(RebootPlan(["pve1", "pve2"], settle_s=300), NODES, lambda n: fc,
+                       now=clock.now, sleep=clock.sleep,
+                       before_next=lambda d, r: (seen.append(clock.t), r)[1])
+    t_pve1 = fc.reboots[0][1]
+    assert seen[0] - t_pve1 >= 65 + 30 + 300
+
+
+# ── CLI: interactive flow end to end against the fake cluster ────────────────
+
+def _cli_env(monkeypatch, answers):
+    import asyncio  # noqa: F401
+    import socket
+    import types
+
+    import cli
+    import lib.node_reboot as nr
+    from lib.proxmox import ClusterStatus, GuestInfo, NodeStatus
+
+    clock = Clock()
+    fc = FakeCluster(clock)
+    cfg = types.SimpleNamespace(
+        proxmox=types.SimpleNamespace(host="pve-pve3.example"),
+        ssh=types.SimpleNamespace(node_host=lambda n: f"pve-{n}.example"),
+        pihole_instances=[],
+    )
+    guests = [GuestInfo(v, name, node, "qemu", "running") for node, g in fc.guests.items() for v, name in g.items()]
+
+    async def fake_status(_):
+        return ClusterStatus(nodes=[NodeStatus(n, True, uptime=3600) for n in NODES], guests=guests)
+
+    real_run = nr.run_rolling_reboot
+    monkeypatch.setattr(cli, "_load", lambda: cfg)
+    monkeypatch.setattr(cli, "fetch_cluster_status", fake_status)
+    monkeypatch.setattr(cli, "_interactive", lambda: True)
+    monkeypatch.setattr(socket, "gethostname", lambda: "elsewhere")
+    monkeypatch.setattr(nr, "ProxmoxNodeApi", lambda cfg, host=None: fc)
+    monkeypatch.setattr(nr, "run_rolling_reboot",
+                        lambda *a, **k: real_run(*a, now=clock.now, sleep=clock.sleep, **k))
+    asked = []
+    it = iter(answers)
+
+    def ask(prompt, **kw):
+        asked.append(prompt)
+        return next(it)
+
+    monkeypatch.setattr(cli.Prompt, "ask", staticmethod(ask))
+    monkeypatch.setattr(cli.Confirm, "ask", staticmethod(lambda *a, **k: True))
+    return cli, fc, asked
+
+
+def test_cli_reorders_then_asks_between_nodes(monkeypatch):
+    from typer.testing import CliRunner
+    # plan editor: reorder to 3 1 2, start; after pve3: swap remaining; after next: continue
+    cli, fc, asked = _cli_env(monkeypatch, ["3 1 2", "", "2 1", "", ""])
+    res = CliRunner().invoke(cli.app, ["reboot", "nodes", "pve1", "pve2", "pve3", "-w", "1m"])
+    assert res.exit_code == 0, res.output
+    assert [n for n, _ in fc.reboots] == ["pve3", "pve2", "pve1"]
+    assert asked == ["plan", "plan", "next", "next", "next"]
+
+
+def test_cli_stop_between_nodes(monkeypatch):
+    from typer.testing import CliRunner
+    cli, fc, _ = _cli_env(monkeypatch, ["", "q"])
+    res = CliRunner().invoke(cli.app, ["reboot", "nodes", "pve1", "pve2", "-w", "0"])
+    assert res.exit_code == 0, res.output
+    assert [n for n, _ in fc.reboots] == ["pve1"]
+    assert "stopped by user" in res.output
+
+
+def test_cli_no_pause_runs_through(monkeypatch):
+    from typer.testing import CliRunner
+    cli, fc, asked = _cli_env(monkeypatch, [])
+    res = CliRunner().invoke(cli.app, ["reboot", "nodes", "pve1", "pve2", "-y", "--no-pause", "-w", "0"])
+    assert res.exit_code == 0, res.output
+    assert [n for n, _ in fc.reboots] == ["pve1", "pve2"]
+    assert asked == []

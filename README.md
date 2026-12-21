@@ -358,9 +358,9 @@ atc  Air Traffic Control — homelab management CLI
 │       directory into the 'quick' stack and print its live URL.
 ├── radar  Launch the interactive TUI dashboard.
 ├── reboot  Rolling reboots of Proxmox nodes, one at a time
-│   └── nodes  [order] --wait/-w <text> --boot-timeout <text> --guest-timeout
-│       <text> --poll <text> --dry-run --yes/-y  Reboot Proxmox nodes one at a
-│       time in the order you choose.
+│   └── nodes  [order] --wait/-w <text> --pause --boot-timeout <text>
+│       --guest-timeout <text> --poll <text> --dry-run --yes/-y  Reboot Proxmox
+│       nodes one at a time, interactively.
 ├── restart  <selector> -l/--label <text> --yes/-y  Restart running guest(s).
 ├── run  [name] [path_arg] --verbose/-v  Run a script from the configured
 │   scripts folder.
