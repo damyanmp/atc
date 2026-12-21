@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import difflib
 import getpass
 import json as _json
@@ -2703,6 +2704,32 @@ def _unifi_cfg(cfg):
     return cfg.unifi
 
 
+@contextlib.contextmanager
+def _unifi_guard():
+    """Turn controller failures into a one-line error + hint on stderr and
+    exit 1, instead of a raw traceback. Wrap every UniFi network call."""
+    import httpx
+
+    from lib.unifi import UniFiError
+
+    def _fail(msg: str, hint: str = "") -> typer.Exit:
+        econsole.print(f"[red]UniFi error:[/] {rich_escape(msg)}", highlight=False, soft_wrap=True)
+        if hint:
+            econsole.print(f"[dim]{rich_escape(hint)}[/]", highlight=False, soft_wrap=True)
+        return typer.Exit(1)
+
+    try:
+        yield
+    except UniFiError as e:
+        raise _fail(str(e), e.hint) from None
+    except httpx.TimeoutException as e:
+        raise _fail(f"controller timed out ({type(e).__name__})",
+                    "Console reachable but slow, or the Network app is hung.") from None
+    except httpx.TransportError as e:
+        raise _fail(f"can't reach the controller: {e or type(e).__name__}",
+                    "Check base_url in config.yaml and that the console is up.") from None
+
+
 def _unifi_apply(unifi_cfg, plan: UniFiWritePlan, *, yes: bool = False, dry_run: bool = False):
     """Single guarded entry point for any CLI command that mutates UniFi.
 
@@ -2720,7 +2747,8 @@ def _unifi_apply(unifi_cfg, plan: UniFiWritePlan, *, yes: bool = False, dry_run:
     if not _confirm(f"Send {plan.method} to the UniFi controller?", yes):
         econsole.print("[yellow]Aborted — nothing sent.[/]")
         return None
-    return unifi_execute_write_plan(unifi_cfg, plan)
+    with _unifi_guard():
+        return unifi_execute_write_plan(unifi_cfg, plan)
 
 
 def _print_clients_table(clients: list) -> None:
@@ -2746,7 +2774,7 @@ def unifi_clients(
     cfg = _load()
     unifi_cfg = _unifi_cfg(cfg)
 
-    with console.status("[bold]Fetching UniFi clients…[/]"):
+    with _unifi_guard(), console.status("[bold]Fetching UniFi clients…[/]"):
         clients = unifi_fetch_clients(unifi_cfg, site=unifi_cfg.site)
 
     if output == _Out.json:
@@ -2773,7 +2801,7 @@ def unifi_stats(
     cfg = _load()
     unifi_cfg = _unifi_cfg(cfg)
 
-    with console.status("[bold]Fetching UniFi client stats…[/]"):
+    with _unifi_guard(), console.status("[bold]Fetching UniFi client stats…[/]"):
         stats = unifi_fetch_client_stats(unifi_cfg, site=unifi_cfg.site)
 
     if min_mbps:
@@ -2827,7 +2855,7 @@ def unifi_ports(
     cfg = _load()
     unifi_cfg = _unifi_cfg(cfg)
 
-    with console.status("[bold]Fetching UniFi switch port stats…[/]"):
+    with _unifi_guard(), console.status("[bold]Fetching UniFi switch port stats…[/]"):
         ports = unifi_fetch_switch_ports(unifi_cfg, site=unifi_cfg.site)
 
     if device:
@@ -2887,7 +2915,8 @@ def unifi_vpn(
     from lib.unifi import fetch_vpn_status, match_peer
     cfg = _load()
     unifi_cfg = _unifi_cfg(cfg)
-    vpn = fetch_vpn_status(unifi_cfg, site=unifi_cfg.site)
+    with _unifi_guard():
+        vpn = fetch_vpn_status(unifi_cfg, site=unifi_cfg.site)
     hits = match_peer(vpn, key) if key else None
 
     if output == _Out.json:
@@ -2942,7 +2971,8 @@ def unifi_client(
     from lib.unifi import find_clients
     cfg = _load()
     unifi_cfg = _unifi_cfg(cfg)
-    rows = find_clients(unifi_cfg, query, site=unifi_cfg.site, include_offline=offline)
+    with _unifi_guard():
+        rows = find_clients(unifi_cfg, query, site=unifi_cfg.site, include_offline=offline)
     if output == _Out.json:
         print(_json.dumps(rows, indent=2))
     else:
@@ -3805,7 +3835,8 @@ def pihole_audit(
     unifi_cfg = _unifi_cfg(cfg)
 
     with console.status("[bold]Fetching UniFi clients and Pi-hole query history…[/]"):
-        clients = [c for c in unifi_fetch_clients(unifi_cfg, site=unifi_cfg.site) if c.ip]
+        with _unifi_guard():
+            clients = [c for c in unifi_fetch_clients(unifi_cfg, site=unifi_cfg.site) if c.ip]
         seen_ips, errors = asyncio.run(fetch_seen_ips_all(instances))
 
     for name, err in errors:

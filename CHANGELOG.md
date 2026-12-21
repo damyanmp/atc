@@ -7,6 +7,14 @@ track breaking config/CLI changes.
 
 ## [Unreleased]
 
+### Fixed
+- `atc unifi *` no longer dumps a Python traceback when the controller fails.
+  A 502/503/504/401/403/404, a timeout or an unreachable console now prints a
+  one-line error plus a next-step hint on stderr and exits 1. For example,
+  502 means UniFi OS is up but the Network app behind it is hung. The lib now
+  raises `UniFiError`, a `RuntimeError` subclass, so existing callers still
+  catch it.
+
 ## [0.4.0] - 2026-12-16
 
 ### Added

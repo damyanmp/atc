@@ -28,6 +28,59 @@ import httpx
 
 from config import UniFiConfig
 
+# ── Errors ────────────────────────────────────────────────────────────────────
+
+
+class UniFiError(RuntimeError):
+    """A failed controller request. Subclasses RuntimeError so existing
+    `except RuntimeError` callers keep working. `hint` is a short, human
+    next-step line (may be empty); `status` is the HTTP code (None for
+    transport errors)."""
+
+    def __init__(self, message: str, *, status: int | None = None, hint: str = ""):
+        super().__init__(message)
+        self.status = status
+        self.hint = hint
+
+
+_STATUS_HINTS = {
+    401: "Auth rejected: check the UniFi api_key / username+password in config.yaml.",
+    403: "Auth accepted but not allowed: the API key/user lacks permission for this endpoint.",
+    404: "Endpoint not found: check `site` and `udm` in config.yaml, or the Network app version.",
+    502: "UniFi OS is up but the Network application behind it isn't answering "
+         "(hung, restarting or updating). Restart Network or reboot the console.",
+    503: "Network application is starting or unavailable. Retry in a minute.",
+    504: "Network application timed out answering UniFi OS. It's likely overloaded or hung.",
+}
+
+
+def _error_detail(r: httpx.Response, limit: int) -> str:
+    """Pull a readable message out of an error body (JSON `error.message` /
+    `meta.msg` / `message`), falling back to the truncated raw text."""
+    try:
+        body = r.json()
+    except ValueError:
+        return r.text[:limit].strip()
+    if isinstance(body, dict):
+        err = body.get("error")
+        if isinstance(err, dict) and err.get("message"):
+            return str(err["message"])
+        meta = body.get("meta")
+        if isinstance(meta, dict) and meta.get("msg"):
+            return str(meta["msg"])
+        if body.get("message"):
+            return str(body["message"])
+    return r.text[:limit].strip()
+
+
+def _http_error(label: str, method: str, path: str, r: httpx.Response, limit: int = 200) -> UniFiError:
+    detail = _error_detail(r, limit)
+    msg = f"{label} {method} {path} HTTP {r.status_code}"
+    if detail:
+        msg += f": {detail}"
+    return UniFiError(msg, status=r.status_code, hint=_STATUS_HINTS.get(r.status_code, ""))
+
+
 # ── Internal helpers ──────────────────────────────────────────────────────────
 
 def _api_prefix(cfg: UniFiConfig) -> str:
@@ -46,10 +99,10 @@ def _auth_headers(cfg: UniFiConfig) -> dict:
 
 def _login(client: httpx.Client, cfg: UniFiConfig) -> None:
     """Perform cookie-based login for username/password auth."""
-    url = f"{cfg.base_url}/api/auth/login" if cfg.udm else f"{cfg.base_url}/api/login"
-    r = client.post(url, json={"username": cfg.username, "password": cfg.password})
+    path = "/api/auth/login" if cfg.udm else "/api/login"
+    r = client.post(f"{cfg.base_url}{path}", json={"username": cfg.username, "password": cfg.password})
     if not r.is_success:
-        raise RuntimeError(f"UniFi login failed HTTP {r.status_code}: {r.text[:200]}")
+        raise _http_error("UniFi login", "POST", path, r)
 
 
 def _get(cfg: UniFiConfig, path: str) -> dict:
@@ -59,14 +112,14 @@ def _get(cfg: UniFiConfig, path: str) -> dict:
         with _client(cfg) as client:
             r = client.get(url, headers=_auth_headers(cfg))
             if not r.is_success:
-                raise RuntimeError(f"UniFi GET {path} HTTP {r.status_code}: {r.text[:200]}")
+                raise _http_error("UniFi", "GET", path, r)
             return r.json()
     else:
         with _client(cfg) as client:
             _login(client, cfg)
             r = client.get(url)
             if not r.is_success:
-                raise RuntimeError(f"UniFi GET {path} HTTP {r.status_code}: {r.text[:200]}")
+                raise _http_error("UniFi", "GET", path, r)
             return r.json()
 
 
@@ -87,7 +140,7 @@ def _get_v1(cfg: UniFiConfig, path: str):
         with _client(cfg) as client:
             r = client.get(url, headers=_auth_headers(cfg))
             if not r.is_success:
-                raise RuntimeError(f"UniFi v1 GET {path} HTTP {r.status_code}: {r.text[:200]}")
+                raise _http_error("UniFi v1", "GET", path, r)
             return r.json()
 
     result = _one_page(0)
@@ -159,7 +212,7 @@ def execute_write_plan(cfg: UniFiConfig, plan: UniFiWritePlan):
         r = client.request(plan.method, plan.url, headers=_auth_headers(cfg), json=plan.body)
         if not r.is_success:
             label = "UniFi v1" if plan.api == "v1" else "UniFi"
-            raise RuntimeError(f"{label} {plan.method} {plan.path} HTTP {r.status_code}: {r.text[:300]}")
+            raise _http_error(label, plan.method, plan.path, r, limit=300)
         return r.json() if r.text else None
 
 
