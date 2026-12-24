@@ -5205,17 +5205,27 @@ def _acars_fetch_images(cfg) -> dict:
     from concurrent.futures import ThreadPoolExecutor
 
     from lib import image_drift
-    from lib.portainer import fetch_containers, fetch_environments, fetch_images
+    from lib.portainer import fetch_container_config_image, fetch_containers, fetch_environments, fetch_images
     from lib.registry import DockerHubCreds, fetch_manifest_digest, parse_image_ref
 
     pcfg = cfg.portainer
     envs = [e for e in fetch_environments(pcfg) if e.status == 1]
 
+    def ref_of(e, c) -> str:
+        # The list shows the image ID once the host's tag no longer points at
+        # it; inspect still knows the reference the container was created from.
+        if c.image.startswith("sha256:") or (c.image_id and c.image == c.image_id):
+            try:
+                return fetch_container_config_image(pcfg, e.id, c.id) or c.image
+            except Exception:
+                return c.image
+        return c.image
+
     def per_env(e):
         try:
             ctrs = [c for c in fetch_containers(pcfg, e.id, e.name, all_containers=False) if c.state == "running"]
             digests = {i.id: i.repo_digests for i in fetch_images(pcfg, e.id, e.name)}
-            return e.name, [image_drift.RunningImage(c.name, e.name, c.image, c.image_id,
+            return e.name, [image_drift.RunningImage(c.name, e.name, ref_of(e, c), c.image_id,
                                                      digests.get(c.image_id, [])) for c in ctrs], None
         except Exception as ex:
             return e.name, [], ex
@@ -5290,8 +5300,8 @@ def _acars_next(source: str, message: str) -> str:
             return "atc media seerr list"
         return "atc media status"
     if source == "Images":
-        if "no longer points at" in message:
-            return "redeploy its stack (a restart keeps the old image)"
+        if "lists only an image ID" in message:
+            return "atc docker ls --all"
         return "pull + redeploy its stack, or pin the tag (atc versions list)"
     return ""
 

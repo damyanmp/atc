@@ -151,6 +151,23 @@ def fetch_containers(
     return containers
 
 
+def fetch_container_config_image(cfg: PortainerConfig, env_id: int, container_id: str) -> str:
+    """The image reference a container was created from (`Config.Image`).
+
+    The container list shows the image ID instead of the reference once the
+    host's tag no longer points at the running image (re-pulled, re-tagged,
+    or the tag simply removed). Inspect still has the reference.
+    """
+    with _client(cfg) as client:
+        r = client.get(
+            f"{cfg.base_url}/api/endpoints/{env_id}/docker/containers/{container_id}/json",
+            headers=_headers(cfg),
+        )
+        if not r.is_success:
+            raise RuntimeError(f"Portainer container inspect HTTP {r.status_code} (env {env_id}): {r.text[:200]}")
+    return (r.json().get("Config") or {}).get("Image", "")
+
+
 def upload_to_container(
     cfg: PortainerConfig,
     env_id: int,

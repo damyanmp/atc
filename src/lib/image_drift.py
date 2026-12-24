@@ -10,9 +10,14 @@ spend registry rate limits. Pulls nothing.
 Findings are informational: a tag moving upstream is news, not an outage.
 
   drift        the tag now names a different image in the registry
-  stale_local  the tag the container was created from no longer points at
-               the image it runs on that host (re-pulled or re-tagged since),
-               so a recreate would change what runs
+  stale_local  the container lists only an image ID and its reference
+               couldn't be resolved, so it can't be compared
+
+The caller resolves a container that lists an image ID (its tag was moved
+or removed on the host) to the reference it was created from. That
+container is then compared against the registry like any other: a host
+that merely lost its local tag, while the registry tag still names the
+running image, is not a finding.
   not_checked  pinned by digest, built locally, or the registry wanted
                credentials / rate limited / didn't answer — with the reason
 
@@ -113,7 +118,7 @@ def check(
         if img.startswith("sha256:") or (ri.image_id and img == ri.image_id):
             findings.append(ImageFinding(
                 "stale_local", ri.container, ri.env, img,
-                "its tag no longer points at the image it runs (re-pulled or re-tagged since it started)"))
+                "lists only an image ID; the reference it was created from is unknown"))
             continue
         if "@sha256:" in img:
             findings.append(ImageFinding("not_checked", ri.container, ri.env, img, "pinned by digest"))

@@ -45,6 +45,14 @@ def test_drift_when_registry_digest_differs():
     assert "now names a different image" in f.detail
 
 
+def test_host_lost_local_tag_but_registry_still_names_running_image():
+    # Container listed by ID on the host, resolved by the caller to the
+    # reference it was created from: matches the registry, so no finding.
+    fetch, _ = _fetcher({"ghcr.io/o/app:latest": OLD})
+    ri = _ri(image="ghcr.io/o/app:latest", digests=("ghcr.io/o/app@" + OLD,))
+    assert check([ri], {}, 1000.0, fetch) == []
+
+
 def test_stale_local_when_container_lists_an_image_id():
     fetch, calls = _fetcher({})
     [f] = check([_ri(image="sha256:" + "1" * 64)], {}, 1000.0, fetch)

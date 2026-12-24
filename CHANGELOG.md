@@ -21,8 +21,10 @@ track breaking config/CLI changes.
 - `atc acars`: every finding names the command to run next; a failed source
   is reported as `INCOMPLETE`, not an all-clear; `--strict` exits 1 on WARN or
   a failed source; new INFO source `Images` — running containers whose tag
-  now names a different image in the registry, or whose tag was moved off
-  the image they run (cached 6h, `--no-images` to skip). See README
+  now names a different image in the registry (cached 6h, `--no-images` to
+  skip). A container whose tag was merely removed on the host is resolved
+  to the reference it was created from and compared like any other, so a
+  lost local tag alone isn't reported. See README
   "Upgrading notes" for the JSON additions.
 - `atc reboot nodes [ORDER...]` — interactive rolling Proxmox node reboots,
   one node at a time. Opens a plan editor first: reorder by position
