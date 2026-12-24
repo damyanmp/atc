@@ -287,6 +287,34 @@ def label_values(cfg: LokiConfig, label: str | None, since_s: int,
         return sorted(r.json().get("data") or [], key=str.lower)
 
 
+def metric_range(
+    cfg: LokiConfig, query: str, start: float, end: float, step_s: int
+) -> list[dict]:
+    """Run a LogQL metric query (e.g. sum by (host) (count_over_time(...[5m])))
+    over an absolute [start, end] window. Returns [{"labels": {...},
+    "values": [(unix_ts, float), ...]}]. Loki omits points where the range had
+    no lines, so a missing timestamp means zero.
+    """
+    params = {
+        "query": query,
+        "start": str(int(start * 1e9)),
+        "end": str(int(end * 1e9)),
+        "step": f"{int(step_s)}s",
+    }
+    with httpx.Client(verify=cfg.verify_ssl, timeout=60) as client:
+        r = client.get(f"{cfg.base_url}/loki/api/v1/query_range", params=params)
+        if not r.is_success:
+            raise RuntimeError(f"Loki query_range HTTP {r.status_code}: {r.text[:300]}")
+        data = r.json()
+    out = []
+    for res in data.get("data", {}).get("result", []):
+        out.append({
+            "labels": res.get("metric", {}) or {},
+            "values": [(float(ts), float(v)) for ts, v in res.get("values", [])],
+        })
+    return out
+
+
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _NORM_RE = re.compile(r"0x[0-9a-fA-F]+|[0-9a-fA-F]{8,}|\d+")
 

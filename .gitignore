@@ -16,6 +16,8 @@ dist/
 nasa
 default.profraw
 blackbox-*.txt
+blackbox-*.md
+blackbox-*.json
 .coverage
 htmlcov/
 

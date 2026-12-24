@@ -1,831 +1,1360 @@
-"""Blackbox — diagnostic snapshot collector.
+"""Blackbox — incident-window diagnostic dump.
 
-Gathers data from every layer of the stack in parallel and returns a
-BlackboxDump that can be rendered to a plain-text file for analysis.
+Point it at a time ("what happened around 14:00 yesterday?") and it pulls
+everything the homelab recorded in that window from the sources that keep
+history, merges it into one timeline, and renders it for a human or an agent
+to read (markdown) or parse (JSON).
 
-Sources collected (each optional/skipped if not configured):
-  - Uptime Kuma: current DOWN monitors + last 10 outage events
-  - Proxmox: offline nodes + failed cluster tasks
-  - SSH hosts: journalctl error log from Proxmox nodes + configured extras
-  - Portainer: container health + logs for unhealthy/exited containers
-  - Home Assistant: error log tail
-  - Prometheus: active/firing alert rules
-  - UniFi Network: device inventory, recent reboots, firmware updates, offline devices
+History sources (window-accurate, work for past incidents):
+  - Prometheus: alerts that fired, scrape targets down, host reboots,
+    container (re)starts / disappearances (cAdvisor), OOM kills, CPU/mem/disk
+    peaks, gaps in Prometheus's own data, Uptime Kuma monitor_status if scraped
+  - Loki: host journals, syslog/varlogs, container logs (error level), Pi-hole,
+    plus per-host log volume to spot hosts that went silent
+  - Proxmox: failed tasks, node reboots (from node uptime)
+  - Home Assistant: HA restarts, bursts of entities going unavailable
+  - UniFi: device reboots / firmware changes (last boot only)
+  - SSH journalctl: only for hosts whose journal isn't already in Loki
+
+Current-state sources (labelled "now" in the output, not incident-time):
+  container states, Proxmox node status, UniFi device table, Uptime Kuma
+  monitor status, HA persistent notifications.
+
+Design rules: every log source is clustered (same line differing only in
+numbers = one entry with a count), lines that repeat steadily across the whole
+window go to "Background" instead of the timeline, and info-level chatter is
+never pulled in the first place.
 """
 from __future__ import annotations
 
 import asyncio
+import math
 import re
-from dataclasses import dataclass, field
-from datetime import UTC, datetime
+import statistics
+import time
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime, timedelta, tzinfo
 from typing import TYPE_CHECKING
-
-import httpx
 
 if TYPE_CHECKING:
     from config import Config
 
 
-# ── Result dataclasses ────────────────────────────────────────────────────────
+# ── Time window ───────────────────────────────────────────────────────────────
+
+_REL_RE = re.compile(r"^-?\s*(\d+(?:\.\d+)?)\s*([smhdw])\s*(?:ago)?$", re.IGNORECASE)
+_REL_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+_DAYWORD_RE = re.compile(r"^(today|yesterday)(?:\s+(\d{1,2}:\d{2}(?::\d{2})?))?$", re.IGNORECASE)
+_CLOCK_RE = re.compile(r"^\d{1,2}:\d{2}(?::\d{2})?$")
+
+
+def _parse_clock(text: str) -> tuple[int, int, int]:
+    parts = [int(p) for p in text.split(":")]
+    while len(parts) < 3:
+        parts.append(0)
+    h, m, s = parts
+    if not (0 <= h < 24 and 0 <= m < 60 and 0 <= s < 60):
+        raise ValueError(f"bad time of day {text!r}")
+    return h, m, s
+
+
+def parse_when(text: str, now: float, tz: tzinfo) -> float:
+    """Turn a user time into a Unix timestamp.
+
+    Accepts: "now"; relative "90m", "26h", "1d ago", "-2h"; "today 14:00",
+    "yesterday 14:00", "yesterday"; bare "14:00" (today, or yesterday if that
+    is still in the future); ISO "2026-12-23 14:00" / "2026-12-23T14:00:00-05:00".
+    Times without an offset are read in `tz`.
+    """
+    t = text.strip()
+    if not t or t.lower() == "now":
+        return now
+    m = _REL_RE.match(t)
+    if m:
+        return now - float(m.group(1)) * _REL_UNITS[m.group(2).lower()]
+    local_now = datetime.fromtimestamp(now, tz)
+    m = _DAYWORD_RE.match(t)
+    if m:
+        day = local_now.date() - timedelta(days=1 if m.group(1).lower() == "yesterday" else 0)
+        h, mi, s = _parse_clock(m.group(2)) if m.group(2) else (0, 0, 0)
+        if not m.group(2) and m.group(1).lower() == "yesterday":
+            h, mi, s = 12, 0, 0  # bare "yesterday" = midday; pair with a wide --hours
+        return datetime(day.year, day.month, day.day, h, mi, s, tzinfo=tz).timestamp()
+    if _CLOCK_RE.match(t):
+        h, mi, s = _parse_clock(t)
+        cand = local_now.replace(hour=h, minute=mi, second=s, microsecond=0)
+        if cand.timestamp() > now:
+            cand -= timedelta(days=1)
+        return cand.timestamp()
+    try:
+        dt = datetime.fromisoformat(t.replace("Z", "+00:00"))
+    except ValueError:
+        raise ValueError(
+            f"can't read time {text!r} — use e.g. 14:00, 'yesterday 14:00', "
+            f"'2026-12-23 14:00', or 26h"
+        ) from None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=tz)
+    return dt.timestamp()
+
 
 @dataclass
-class BBUptimeKuma:
-    down_monitors: list[str] = field(default_factory=list)   # "name (uptime 24h: X%)"
-    outages: list[str] = field(default_factory=list)          # formatted outage lines
-    outage_note: str = ""   # informational note when outage history unavailable
-    error: str = ""
+class Window:
+    start: float
+    end: float
+    tz: tzinfo
+    anchor: float | None = None   # the --at time, if one was given
+    collected_at: float = 0.0
+
+    @property
+    def seconds(self) -> int:
+        return max(1, int(self.end - self.start))
+
+    @property
+    def is_live(self) -> bool:
+        """True when the window ends at (about) collection time."""
+        return self.collected_at - self.end < 120
+
+    def fmt(self, ts: float, with_date: bool | None = None) -> str:
+        d = datetime.fromtimestamp(ts, self.tz)
+        if with_date is None:
+            with_date = (self.end - self.start) > 20 * 3600 or (
+                datetime.fromtimestamp(self.start, self.tz).date()
+                != datetime.fromtimestamp(self.end, self.tz).date()
+            )
+        return d.strftime("%m-%d %H:%M:%S" if with_date else "%H:%M:%S")
+
+    def iso(self, ts: float) -> str:
+        return datetime.fromtimestamp(ts, self.tz).isoformat(timespec="seconds")
+
+
+def make_window(
+    at: str | None,
+    hours: float,
+    after_minutes: float | None,
+    tz: tzinfo,
+    now: float | None = None,
+) -> Window:
+    """Window = [at - hours, at + after], clipped to now.
+
+    With no --at, the window ends now (after = 0). With --at, after defaults to
+    30 minutes so the recovery is in view too.
+    """
+    now = time.time() if now is None else now
+    if hours <= 0:
+        raise ValueError("--hours must be positive")
+    anchor = parse_when(at, now, tz) if at else None
+    if anchor is not None and anchor > now:
+        raise ValueError("--at is in the future")
+    base = now if anchor is None else anchor
+    after = (0.0 if anchor is None else 30.0) if after_minutes is None else after_minutes
+    start = base - hours * 3600
+    end = min(now, base + after * 60)
+    return Window(start=start, end=end, tz=tz, anchor=anchor, collected_at=now)
+
+
+def fmt_duration(seconds: float) -> str:
+    s = int(round(seconds))
+    if s < 60:
+        return f"{s}s"
+    d, rem = divmod(s, 86400)
+    h, rem = divmod(rem, 3600)
+    m, _ = divmod(rem, 60)
+    if d:
+        return f"{d}d{h}h" if h else f"{d}d"
+    if h:
+        return f"{h}h{m:02d}m" if m else f"{h}h"
+    return f"{m}m"
+
+
+# ── Result model ──────────────────────────────────────────────────────────────
+
+SEV_RANK = {"crit": 0, "warn": 1, "info": 2}
 
 
 @dataclass
-class BBProxmox:
-    offline_nodes: list[str] = field(default_factory=list)
-    failed_tasks: list[str] = field(default_factory=list)
-    error: str = ""
+class Event:
+    ts: float
+    source: str
+    where: str
+    what: str
+    sev: str = "warn"           # crit | warn | info
+    end: float | None = None    # interval end, if this is a span
+    count: int = 1              # collapsed repeats
+    detail: str = ""            # extra context (sample line, labels)
 
 
 @dataclass
-class BBHostLog:
+class SourceResult:
     name: str
-    host: str
-    journal_errors: str = ""
-    error: str = ""
-
-
-@dataclass
-class BBDockerEnv:
-    name: str
-    containers: list[str] = field(default_factory=list)       # one-line summaries
-    outages: list[str] = field(default_factory=list)          # formatted outage lines
-    logs: dict[str, str] = field(default_factory=dict)        # container_name → log text
-    error: str = ""
-
-
-@dataclass
-class BBHomeAssistant:
-    error_log: str = ""
-    error: str = ""
-
-
-@dataclass
-class BBPrometheus:
-    firing_alerts: list[str] = field(default_factory=list)
-    error: str = ""
-
-
-@dataclass
-class BBLoki:
-    syslog_events: list[str] = field(default_factory=list)   # filtered, formatted "[ts] host: line"
-    pihole_events: list[str] = field(default_factory=list)
-    syslog_lines_scanned: int = 0
-    pihole_lines_scanned: int = 0
-    error: str = ""
-
-
-@dataclass
-class BBUniFi:
-    devices: list[str] = field(default_factory=list)           # full device table, one line each
-    recent_reboots: list[str] = field(default_factory=list)    # boot time inside window
-    firmware_updates: list[str] = field(default_factory=list)  # version changed, inside window
-    offline_devices: list[str] = field(default_factory=list)   # state != 1 (not connected)
+    events: list[Event] = field(default_factory=list)
+    background: list[Event] = field(default_factory=list)  # steady all window
+    stats: list[str] = field(default_factory=list)         # facts about the window
+    state: list[str] = field(default_factory=list)         # current state ("now")
+    notes: list[str] = field(default_factory=list)         # coverage limits
     error: str = ""
 
 
 @dataclass
 class BlackboxDump:
-    collected_at: str
-    window_hours: int
-    uptime_kuma: BBUptimeKuma | None = None
-    proxmox: BBProxmox | None = None
-    ssh_hosts: list[BBHostLog] = field(default_factory=list)
-    docker_envs: list[BBDockerEnv] = field(default_factory=list)
-    homeassistant: BBHomeAssistant | None = None
-    prometheus: BBPrometheus | None = None
-    loki: BBLoki | None = None
-    unifi: BBUniFi | None = None
+    window: Window
+    sources: list[SourceResult] = field(default_factory=list)
+
+    def all_events(self) -> list[Event]:
+        out = [e for s in self.sources for e in s.events]
+        out.sort(key=lambda e: (e.ts, SEV_RANK.get(e.sev, 9)))
+        return out
+
+    def all_background(self) -> list[Event]:
+        out = [e for s in self.sources for e in s.background]
+        out.sort(key=lambda e: -e.count)
+        return out
+
+
+# ── Pure helpers (unit-tested) ────────────────────────────────────────────────
+
+def pick_step(window_s: float, target_points: int = 600, minimum: int = 30) -> int:
+    """Query step so a window comes back in ~target_points samples."""
+    return max(minimum, int(math.ceil(window_s / target_points)))
+
+
+def intervals(timestamps: list[float], step: float, gap_factor: float = 2.5) -> list[tuple[float, float]]:
+    """Group sample timestamps (where a condition held) into [start, end] spans.
+    A gap longer than gap_factor * step splits a span."""
+    spans: list[tuple[float, float]] = []
+    for ts in sorted(timestamps):
+        if spans and ts - spans[-1][1] <= gap_factor * step:
+            spans[-1] = (spans[-1][0], ts)
+        else:
+            spans.append((ts, ts))
+    return spans
+
+
+def distinct_in_window(values: list[float], start: float, end: float) -> list[float]:
+    """Distinct (second-rounded) values that fall inside [start, end]. Used on
+    gauges whose value is itself a timestamp (boot time, container start)."""
+    seen = sorted({int(round(v)) for v in values if start <= v <= end})
+    return [float(v) for v in seen]
+
+
+def silent_gaps(
+    present: list[float],
+    grid_start: float,
+    grid_end: float,
+    step: float,
+    min_gap: float,
+) -> list[tuple[float, float, bool]]:
+    """Spans with no samples on a regular grid. `present` = timestamps that had
+    data. Returns (gap_start, gap_end, ongoing) where ongoing means the source
+    was still silent at grid_end. Only gaps >= min_gap are returned."""
+    if not present:
+        return []
+    pts = sorted(present)
+    gaps: list[tuple[float, float, bool]] = []
+    prev = None
+    for ts in pts:
+        if prev is not None and ts - prev > step * 1.5:
+            gaps.append((prev, ts - step, False))
+        prev = ts
+    if prev is not None and grid_end - prev > step * 1.5:
+        gaps.append((prev, grid_end, True))
+    first = pts[0]
+    if first - grid_start > step * 1.5:
+        gaps.insert(0, (grid_start, first - step, False))
+    return [g for g in gaps if g[1] - g[0] >= min_gap]
+
+
+_NORM_RE = re.compile(r"0x[0-9a-fA-F]+|[0-9a-fA-F]{8,}|\d+")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_LEADING_TS_RE = re.compile(
+    r"^\s*(?:\d{4}[-/]\d{2}[-/]\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?: ?(?:Z|[+-]\d{2}:?\d{2}|UTC|[AP]M))?"
+    r"|[A-Z][a-z]{2} +\d+ \d{2}:\d{2}:\d{2})\s*[|,]?\s*"
+)
+_SYSLOG_PREFIX_RE = re.compile(r"^(?P<host>[\w.-]+) [\w./@()-]+?(?:\[\d+\])?: ")
+_CRIT_WORDS = re.compile(
+    r"\b(fatal|panic(?!=)|segfault|oom|out of memory|killed process|kernel bug|call trace|i/o error"
+    r"|corrupt|read-only file system|no space left|blocked for more than)\b",
+    re.IGNORECASE,
+)
+_LEVEL_RE = re.compile(
+    r"level=\"?(?P<kv>\w+)"
+    r"|\b(?P<tok>EMERG|ALERT|CRITICAL|CRIT|FATAL|PANIC|ERROR|ERR|WARNING|WARN|WRN|NOTICE|INFO|INF|DEBUG|DBG)\b"
+    r"|\[(?P<br>Error|Warn|Warning|Info|Debug|Fatal|ERR|WRN|INF)\]"
+)
+_LEVEL_MAP = {
+    "emerg": "crit", "alert": "crit", "critical": "crit", "crit": "crit", "fatal": "crit", "panic": "crit",
+    "error": "error", "err": "error", "eror": "error",
+    "warning": "warning", "warn": "warning", "wrn": "warning",
+    "notice": "info", "info": "info", "inf": "info", "debug": "info", "dbg": "info",
+}
+_ERRORISH = re.compile(r"\b(error|err|crit|critical|fatal|panic(?!=)|exception|traceback|oom|segfault|killed"
+                       r"|failed|failure)\b", re.IGNORECASE)
+_INFOISH = re.compile(r"level=(?:info|debug)|\b(?:INFO|DEBUG)\b|\[(?:Info|Debug)\]")
+_NETWORK_NOTABLE = re.compile(r"\b(reboot|rebooting|going down|shutting down|firmware|flashing|link down"
+                              r"|no route to host|network is unreachable|dhcp)\b", re.IGNORECASE)
+_VIRTUAL_IFACE = re.compile(r"\b(veth\w+|br-[0-9a-f]{6,}|docker\d+|tap\d+i\d+|fwbr\d+i\d+|fwpr\d+p\d+|fwln\d+i\d+)\b")
+
+
+def line_level(line: str) -> str | None:
+    """The log level the line declares about itself (crit/error/warning/info),
+    or None if it doesn't declare one."""
+    m = _LEVEL_RE.search(line)
+    if not m:
+        return None
+    raw = (m.group("kv") or m.group("tok") or m.group("br") or "").lower()
+    return _LEVEL_MAP.get(raw)
+
+
+def classify(line: str, hint: str = "") -> str:
+    """Severity for a log line: crit (outage words), warn (errors), info.
+
+    The line's own level beats keyword matching, so a Python WARNING that
+    mentions "error" in its payload stays info, and a systemd "Starting
+    apt-daily-upgrade" never becomes a warning just because it says upgrade.
+    """
+    if _CRIT_WORDS.search(line):
+        return "crit"
+    if _VIRTUAL_IFACE.search(line):
+        return "info"  # container/VM network churn, the restart itself is reported elsewhere
+    level = line_level(line) or hint or None
+    if level == "crit":
+        return "crit"
+    if level == "error":
+        return "warn"
+    if level in ("warning", "info"):
+        return "info"
+    if _ERRORISH.search(line) or _NETWORK_NOTABLE.search(line):
+        return "warn"
+    return "info"
+
+
+def clean_line(line: str, width: int = 240) -> str:
+    s = _ANSI_RE.sub("", line).replace("\t", " ").strip()
+    s = _LEADING_TS_RE.sub("", s, count=1)
+    s = re.sub(r"\s+", " ", s)
+    return s if len(s) <= width else s[: width - 1] + "…"
+
+
+def strip_syslog_prefix(line: str, host: str) -> str:
+    """'docker-1 systemd[1]: Started x' -> 'Started x' when the prefix names the
+    same host, so syslog and varlogs copies of one message cluster together."""
+    m = _SYSLOG_PREFIX_RE.match(line)
+    if m and m.group("host").lower() == host.lower():
+        return line[m.end():]
+    return line
+
+
+@dataclass
+class Cluster:
+    where: str
+    sample: str
+    count: int
+    first: float
+    last: float
+    level: str = ""
+
+
+def cluster_lines(rows: list[tuple[float, str, str, str]]) -> list[Cluster]:
+    """rows: (unix_ts, where, line, level). Lines from the same place that differ
+    only in numbers/hex ids collapse into one Cluster."""
+    by_key: dict[tuple[str, str], Cluster] = {}
+    for ts, where, line, level in sorted(rows, key=lambda r: r[0]):
+        text = clean_line(line)
+        if not text:
+            continue
+        key = (where, _NORM_RE.sub("#", text)[:160])
+        c = by_key.get(key)
+        if c is None:
+            by_key[key] = Cluster(where=where, sample=text, count=1, first=ts, last=ts, level=level)
+        else:
+            c.count += 1
+            c.last = ts
+    return sorted(by_key.values(), key=lambda c: c.first)
+
+
+def is_steady(c: Cluster, window_s: float, min_count: int = 6, coverage: float = 0.75) -> bool:
+    """A line that repeats across (nearly) the whole window is background noise,
+    not the incident: chronic warnings, per-minute cron errors."""
+    return c.count >= min_count and (c.last - c.first) >= coverage * window_s
+
+
+def clusters_to_events(
+    clusters: list[Cluster], source: str, window_s: float, baseline: dict[int, int] | None = None
+) -> tuple[list[Event], list[Event]]:
+    """Clusters -> (timeline events, background). Severity comes from the
+    sample line (see classify), with the cluster's source level as a hint.
+
+    baseline maps id(cluster) -> how often the same message appeared in the
+    equal-length stretch before the window. When known, a cluster is
+    background only if it ran at a similar rate before; a message that is new
+    or 3x more frequent stays in the timeline even if it fills the window.
+    Without a baseline, falls back to is_steady (spans the whole window)."""
+    events: list[Event] = []
+    background: list[Event] = []
+    baseline = baseline or {}
+    for c in clusters:
+        sev = classify(c.sample, c.level)
+        e = Event(
+            ts=c.first,
+            end=c.last if c.count > 1 and c.last > c.first else None,
+            source=source,
+            where=c.where,
+            what=c.sample,
+            sev=sev,
+            count=c.count,
+        )
+        base = baseline.get(id(c))
+        if base is None:
+            is_bg = is_steady(c, window_s)
+        else:
+            is_bg = base > 0 and c.count < 3 * base and c.count >= 6
+            if not is_bg and base > 0 and c.count >= 6:
+                e.detail = f"{c.count / base:.0f}x its rate before the window ({base} before)"
+            elif base == 0 and c.count >= 6:
+                e.detail = "not seen in the same stretch before the window"
+        (background if is_bg else events).append(e)
+    return events, background
+
+
+def group_restarts(
+    starts: list[tuple[float, str, str]], bucket_s: float = 120, min_group: int = 3
+) -> list[Event]:
+    """starts: (ts, where, container). Many containers on one host starting in
+    the same couple of minutes (host boot, Watchtower run, stack redeploy) become
+    one event instead of a wall of lines."""
+    by_host: dict[str, list[tuple[float, str]]] = {}
+    for ts, where, name in starts:
+        by_host.setdefault(where, []).append((ts, name))
+    events: list[Event] = []
+
+    def flush(where: str, group: list[tuple[float, str]]) -> None:
+        if not group:
+            return
+        names = sorted({n for _, n in group})
+        if len(names) >= min_group:
+            shown = ", ".join(names[:10]) + (f", +{len(names) - 10} more" if len(names) > 10 else "")
+            events.append(Event(
+                ts=group[0][0], end=group[-1][0] if group[-1][0] > group[0][0] else None,
+                source="prometheus", where=where, sev="warn", count=len(names),
+                what=f"{len(names)} containers (re)started together: {shown}",
+            ))
+        else:
+            for ts, n in group:
+                events.append(Event(ts=ts, source="prometheus", where=where, sev="warn",
+                                    what=f"container {n} (re)started"))
+
+    for where, items in by_host.items():
+        items.sort()
+        group: list[tuple[float, str]] = []
+        for ts, name in items:
+            if group and ts - group[-1][0] > bucket_s:
+                flush(where, group)
+                group = []
+            group.append((ts, name))
+        flush(where, group)
+    return events
+
+
+def quiet_spans(
+    values: list[tuple[float, float]],
+    start: float,
+    end: float,
+    step: float,
+    normal: float,
+    min_span: float,
+    ratio: float = 0.1,
+) -> list[tuple[float, float, float, bool]]:
+    """Stretches inside [start, end] where a per-step count stayed below
+    ratio * normal (missing points count as zero). Returns (span_start,
+    span_end, avg_fraction_of_normal, ongoing_at_end)."""
+    if normal <= 0 or not values:
+        return []
+    have = {int(round(t)): v for t, v in values}
+    # grid aligned to the returned samples
+    anchor = values[0][0]
+    k0 = math.ceil((start - anchor) / step)
+    k1 = math.floor((end - anchor) / step)
+    spans: list[tuple[float, float, float, bool]] = []
+    run: list[tuple[float, float]] = []
+
+    def flush(ongoing: bool):
+        if run and run[-1][0] - run[0][0] + step >= min_span:
+            frac = (sum(v for _, v in run) / len(run)) / normal
+            spans.append((run[0][0], run[-1][0] + step if not ongoing else end, frac, ongoing))
+
+    for k in range(k0, k1 + 1):
+        t = anchor + k * step
+        v = have.get(int(round(t)), 0.0)
+        if v < ratio * normal:
+            run.append((t, v))
+        else:
+            flush(False)
+            run = []
+    flush(True)
+    # a few minutes of activity between two long quiet stretches is a blip
+    # (a reconnect burst), not a recovery: merge them
+    merged: list[tuple[float, float, float, bool]] = []
+    for sp in spans:
+        if merged and sp[0] - merged[-1][1] <= 3 * step:
+            a, b = merged[-1], sp
+            la, lb = a[1] - a[0], b[1] - b[0]
+            merged[-1] = (a[0], b[1], (a[2] * la + b[2] * lb) / max(1.0, la + lb), b[3])
+        else:
+            merged.append(sp)
+    return merged
+
+
+def normal_rate(values: list[tuple[float, float]], before: float, step: float, grid_start: float) -> float:
+    """Typical per-step count: median over the stretch before `before` (zeros
+    filled in), so an outage filling most of the window doesn't drag the
+    baseline down. Falls back to the 75th percentile of what's there."""
+    have = {int(round(t)): v for t, v in values}
+    if values:
+        anchor = values[0][0]
+        k0 = math.ceil((grid_start - anchor) / step)
+        k1 = math.floor((before - anchor) / step)
+        pre = [have.get(int(round(anchor + k * step)), 0.0) for k in range(k0, k1 + 1)]
+        if len(pre) >= 5:
+            return statistics.median(pre)
+    vals = sorted(v for _, v in values)
+    return vals[int(0.75 * (len(vals) - 1))] if vals else 0.0
+
+
+_LITERAL_SPLIT = re.compile(r"[\d\"\\'`]|[0-9a-fA-F]{6,}|\s{2,}|…")
+
+
+def stable_literal(sample: str, min_len: int = 10) -> str | None:
+    """Longest piece of a log line with no numbers/ids/quotes, usable as a
+    Loki |= filter to find the same message outside the window."""
+    pieces = [p.strip() for p in _LITERAL_SPLIT.split(sample)]
+    pieces = [p for p in pieces if len(p) >= min_len]
+    return max(pieces, key=len) if pieces else None
+
+
+def peak(values: list[tuple[float, float]]) -> tuple[float, float] | None:
+    """(ts, value) of the maximum sample."""
+    if not values:
+        return None
+    return max(values, key=lambda tv: tv[1])
+
+
+def increases(values: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """(ts, delta) for every sample where a counter went up."""
+    out = []
+    for (_, v0), (t1, v1) in zip(values, values[1:], strict=False):
+        if v1 > v0:
+            out.append((t1, v1 - v0))
+    return out
 
 
 # ── Collectors ────────────────────────────────────────────────────────────────
 
-def _collect_uptimekuma(cfg) -> BBUptimeKuma:
-    from lib.uptimekuma import fetch_monitors, fetch_outages, status_label
+def _host_name_map(cfg, w: Window) -> dict[str, str]:
+    """Prometheus instance -> node nodename (falls back to the instance)."""
+    from lib.prometheus import query
 
-    result = BBUptimeKuma()
     try:
-        monitors = fetch_monitors(cfg.uptimekuma)
-        for m in monitors:
-            label, _ = status_label(m.status)
-            if m.status != 1:  # not UP
-                result.down_monitors.append(
-                    f"{m.name} — {label} (uptime 24h: {m.uptime_24h*100:.0f}%,"
-                    f" 30d: {m.uptime_720h*100:.0f}%)"
-                )
+        res = query(cfg.prometheus, "node_uname_info", at=w.end)
+    except Exception:
+        return {}
+    out = {}
+    for r in res:
+        node = r.metric.get("nodename", "")
+        # node-exporter in a container reports the container id as nodename
+        if node and not re.fullmatch(r"[0-9a-f]{12}", node):
+            out[r.metric.get("instance", "")] = node
+    return out
+
+
+def collect_prometheus(cfg, w: Window) -> SourceResult:
+    from lib.prometheus import query_range_between
+
+    r = SourceResult("prometheus")
+    pc = cfg.prometheus
+    step = pick_step(w.seconds)
+    names = _host_name_map(cfg, w)
+
+    def where_of(metric: dict) -> str:
+        inst = metric.get("instance", "")
+        return names.get(inst) or metric.get("job") or inst or "?"
+
+    def rng(q: str):
+        return query_range_between(pc, q, w.start, w.end, step)
+
+    # Prometheus's own coverage: no `up` samples at all = Prometheus was down.
+    try:
+        cov = rng("count(up)")
+        present = [ts for s in cov for ts, _ in s.values]
+        if not present:
+            r.notes.append("Prometheus has no data at all for this window (retention, or it was down).")
+        for g0, g1, ongoing in silent_gaps(present, w.start, w.end, step, min_gap=max(300, 3 * step)):
+            r.events.append(Event(ts=g0, end=g1, source="prometheus", where="prometheus", sev="crit",
+                                  what="Prometheus recorded nothing (scraper or host down?)"
+                                  + (" — still silent at window end" if ongoing else "")))
     except Exception as e:
-        result.error = f"monitor fetch failed: {e}"
+        r.error = f"query failed: {e}"
+        return r
 
-    try:
-        outages = fetch_outages(cfg.uptimekuma, limit=10)
-        for o in outages:
-            dur = f"{o.duration_min}m" if o.ended_at != "ongoing" else "ONGOING"
-            msg = f" — {o.error_msg}" if o.error_msg else ""
-            result.outages.append(
-                f"[{o.started_at[:19]}] {o.monitor_name}: DOWN for {dur}{msg}"
-            )
-        if not outages:
-            result.outage_note = "no status page configured — outage history unavailable"
-    except Exception as e:
-        if not result.error:
-            result.error = f"outage history failed: {e}"
-        else:
-            result.error += f"; outage history failed: {e}"
+    errors: list[str] = []
 
-    return result
-
-
-def _collect_proxmox(cfg, window_hours: int) -> BBProxmox:
-    from proxmoxer import ProxmoxAPI
-
-
-    result = BBProxmox()
-    try:
-        px = ProxmoxAPI(
-            cfg.proxmox.host,
-            port=cfg.proxmox.port,
-            user=cfg.proxmox.user,
-            token_name=cfg.proxmox.token_name,
-            token_value=cfg.proxmox.token_value,
-            verify_ssl=cfg.proxmox.verify_ssl,
-            timeout=10,
-        )
-
-        # Offline nodes
-        for node in px.nodes.get():
-            if node.get("status") != "online":
-                result.offline_nodes.append(
-                    f"{node['node']} — status: {node.get('status', 'unknown')}"
-                )
-
-        # Recent failed cluster tasks
-        import time
-        since = int(time.time()) - (window_hours * 3600)
+    def guard(label: str, fn):
         try:
-            tasks = px.cluster.tasks.get()
-            for t in tasks:
-                starttime = int(t.get("starttime", 0))
-                if starttime < since:
-                    continue
-                status = t.get("status", "")
-                if status not in ("OK", ""):
-                    ts = datetime.fromtimestamp(starttime, tz=UTC).isoformat()
-                    result.failed_tasks.append(
-                        f"[{ts[:19]}] {t.get('node','?')} {t.get('type','?')}"
-                        f" {t.get('id','?')} — {status}"
-                    )
+            fn()
         except Exception as e:
-            result.failed_tasks.append(f"[task fetch error: {e}]")
+            errors.append(f"{label}: {e}")
 
-    except Exception as e:
-        result.error = str(e)
+    def alerts():
+        n = 0
+        for s in rng('ALERTS{alertstate="firing"}'):
+            name = s.metric.get("alertname", "?")
+            if name in ("Watchdog", "NoAlertsFiring", "DeadMansSwitch"):
+                continue
+            sev = "crit" if s.metric.get("severity", "") in ("critical", "page", "crit") else "warn"
+            for a, b in intervals([ts for ts, _ in s.values], step):
+                n += 1
+                r.events.append(Event(
+                    ts=a, end=b if b > a else None, source="prometheus", where=where_of(s.metric),
+                    sev=sev, what=f"alert {name} firing ({fmt_duration(b - a + step)})",
+                    detail=", ".join(f"{k}={v}" for k, v in s.metric.items()
+                                     if k not in ("__name__", "alertstate", "alertname")),
+                ))
+        r.stats.append(f"{n} alert firing span(s)")
 
-    return result
+    def targets_down():
+        n = 0
+        for s in rng("up == 0"):
+            for a, b in intervals([ts for ts, _ in s.values], step):
+                n += 1
+                r.events.append(Event(
+                    ts=a, end=b if b > a else None, source="prometheus", where=where_of(s.metric),
+                    sev="crit", what=f"scrape target down: job={s.metric.get('job', '?')} "
+                                     f"({fmt_duration(b - a + step)})",
+                ))
+        r.stats.append(f"{n} scrape-target outage(s)")
 
+    def reboots():
+        for s in rng("node_boot_time_seconds"):
+            for boot in distinct_in_window([v for _, v in s.values], w.start, w.end):
+                r.events.append(Event(ts=boot, source="prometheus", where=where_of(s.metric),
+                                      sev="crit", what="host booted (reboot or power loss)"))
 
-async def _collect_host_journal(name: str, host: str, user: str | None, ssh_cfg, window_hours: int) -> BBHostLog:
-    from lib.ssh import run_command
+    def containers():
+        series = rng('max by (name, job) (container_start_time_seconds{name!=""})')
+        starts = []
+        gone = []
+        for s in series:
+            name = s.metric.get("name", "?")
+            job = s.metric.get("job", "?")
+            for st in distinct_in_window([v for _, v in s.values], w.start, w.end):
+                starts.append((st, job, name))
+            if s.values and s.values[-1][0] < w.end - 3 * step:
+                gone.append((s.values[-1][0], job, name))
+        r.events.extend(group_restarts(starts))
+        for ts, job, name in gone:
+            r.events.append(Event(ts=ts, source="prometheus", where=job, sev="warn",
+                                  what=f"container {name} stopped reporting (stopped or removed)"))
+        r.stats.append(f"{len(starts)} container start(s), {len(gone)} container(s) disappeared "
+                       f"(cAdvisor: {', '.join(sorted({s.metric.get('job', '?') for s in series})) or 'none'})")
 
-    cmd = (
-        f"journalctl -p err --since '{window_hours} hours ago' "
-        f"--no-pager -q -o short-iso 2>/dev/null | tail -n 300"
-    )
-    result = await run_command(host, cmd, ssh_cfg, user=user or None)
-    r = BBHostLog(name=name, host=host)
-    if result.success or result.stdout:
-        r.journal_errors = result.stdout or "(no errors in window)"
-    else:
-        r.error = result.stderr or "command failed"
+    def ooms():
+        for s in rng("node_vmstat_oom_kill"):
+            for ts, d in increases(s.values):
+                r.events.append(Event(ts=ts, source="prometheus", where=where_of(s.metric), sev="crit",
+                                      what=f"kernel OOM killer fired ({int(d)} kill(s))"))
+
+    def peaks():
+        specs = [
+            ("memory", "100 * (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)", 90),
+            ("cpu", '100 * (1 - avg by (instance, job) (rate(node_cpu_seconds_total{mode="idle"}[5m])))', 90),
+            ("disk", f'100 * max by (instance, job) (1 - node_filesystem_avail_bytes{{{_REAL_FS}}}'
+                     f' / node_filesystem_size_bytes{{{_REAL_FS}}})', 90),
+        ]
+        for label, q, threshold in specs:
+            parts = []
+            for s in rng(q):
+                p = peak(s.values)
+                if not p:
+                    continue
+                ts, val = p
+                where = where_of(s.metric)
+                parts.append(f"{where} {val:.0f}% at {w.fmt(ts)}")
+                if val >= threshold:
+                    r.events.append(Event(ts=ts, source="prometheus", where=where, sev="warn",
+                                          what=f"{label} peaked at {val:.0f}%"))
+            if parts:
+                r.stats.append(f"{label} peak: " + "; ".join(parts))
+
+    def kuma():
+        series = rng("monitor_status == 0")
+        for s in series:
+            name = s.metric.get("monitor_name", "?")
+            for a, b in intervals([ts for ts, _ in s.values], step):
+                r.events.append(Event(ts=a, end=b if b > a else None, source="uptime-kuma", where=name,
+                                      sev="crit", what=f"monitor DOWN ({fmt_duration(b - a + step)})",
+                                      detail=s.metric.get("monitor_url", "") or s.metric.get("monitor_hostname", "")))
+
+    for label, fn in [("alerts", alerts), ("targets", targets_down), ("reboots", reboots),
+                      ("containers", containers), ("oom", ooms), ("peaks", peaks), ("kuma", kuma)]:
+        guard(label, fn)
+    if errors:
+        r.error = "; ".join(errors)
     return r
 
 
-async def _collect_all_ssh(cfg, window_hours: int) -> list[BBHostLog]:
+_REAL_FS = 'fstype!~"tmpfs|overlay|squashfs|ramfs|nsfs"'
+
+
+# Loki selectors. detected_level is Loki's own level detection; filtering on it
+# keeps info chatter (health checks, Loki logging its own queries) out entirely.
+_DOCKER_ERR = '{job="docker"} | detected_level=~"error|fatal|critical|panic"'
+_DOCKER_WARN = '{job="docker"} | detected_level=~"warn|warning"'
+_JOURNAL_BAD = '{job="journal", severity=~"error|err|crit|critical|alert|emerg|emergency|warning"}'
+
+
+def _baseline_counts(cfg, w: Window, clusters: list[Cluster], host_label: str = "host",
+                     max_queries: int = 15) -> dict[int, int]:
+    """For clusters that would look like background, count the same message in
+    the equal stretch before the window (one cheap Loki count per cluster)."""
+    from lib.loki import _logql_str
+
+    import httpx
+
+    cands = [c for c in clusters if c.count >= 6 and (c.last - c.first) >= 0.4 * w.seconds]
+    cands.sort(key=lambda c: -c.count)
+    out: dict[int, int] = {}
+    with httpx.Client(verify=cfg.loki.verify_ssl, timeout=20) as client:
+        for c in cands[:max_queries]:
+            lit = stable_literal(c.sample)
+            host = c.where.split("/", 1)[0]
+            if not lit or not host:
+                continue
+            q = (f'sum(count_over_time({{{host_label}={_logql_str(host)}}} |= {_logql_str(lit)} '
+                 f'[{w.seconds}s]))')
+            try:
+                resp = client.get(f"{cfg.loki.base_url}/loki/api/v1/query",
+                                  params={"query": q, "time": str(int(w.start * 1e9))})
+                res = resp.json().get("data", {}).get("result", []) if resp.is_success else None
+            except Exception:
+                res = None
+            if res is None:
+                continue
+            out[id(c)] = int(float(res[0]["value"][1])) if res else 0
+    return out
+
+
+def _loki_rows(cfg, query: str, w: Window, limit: int) -> tuple[list[dict], bool]:
+    from lib.loki import fetch_lines
+
+    rows = fetch_lines(cfg.loki, query, since_s=w.seconds, until_s=0, limit=limit, now=w.end)
+    return rows, len(rows) >= limit
+
+
+def _ts(row: dict) -> float:
+    return datetime.fromisoformat(row["ts"]).timestamp()
+
+
+def collect_loki(cfg, w: Window) -> SourceResult:
+    from lib import loki
+
+    r = SourceResult("loki")
+    errors: list[str] = []
+    truncated: list[str] = []
+
+    def run(label: str, fn):
+        try:
+            fn()
+        except Exception as e:
+            errors.append(f"{label}: {e}")
+
+    # 1. Log volume per host: a busy host that goes quiet is often the outage.
+    def volume():
+        step = pick_step(w.seconds, target_points=120, minimum=60)
+        ctx_start = w.start - w.seconds  # equal stretch before the window = "normal"
+        q = f'sum by (host, job) (count_over_time({{job=~".+"}}[{step}s]))'
+        series = loki.metric_range(cfg.loki, q, ctx_start, w.end, step)
+        totals: dict[str, float] = {}
+        for s in series:
+            host = s["labels"].get("host", "?")
+            job = s["labels"].get("job", "?")
+            vals = s["values"]
+            in_win = [(t, v) for t, v in vals if t >= w.start]
+            totals[host] = totals.get(host, 0) + sum(v for _, v in in_win)
+            normal = normal_rate(vals, w.start, step, ctx_start)
+            if normal < 3:
+                continue  # sparse stream: a quiet stretch is normal for it
+            for a, b, frac, ongoing in quiet_spans(vals, w.start, w.end, step, normal,
+                                                   min_span=max(600, 3 * step)):
+                what = ("stopped sending logs" if frac < 0.01 else
+                        f"log volume dropped to {frac * 100:.0f}% of normal")
+                r.events.append(Event(
+                    ts=a, end=b, source="loki", where=f"{host}/{job}", sev="crit",
+                    what=what + (" — still quiet at window end" if ongoing else f" for {fmt_duration(b - a)}")
+                    + " (host down, hung, network, or log shipper)",
+                    detail=f"normal ≈ {normal:.0f} lines per {fmt_duration(step)}",
+                ))
+        rows = sorted(((n, h) for h, n in totals.items()), reverse=True)
+        r.stats.append("log lines in window: " + ", ".join(f"{h} {int(n):,}" for n, h in rows[:14]))
+
+    # 2. Container errors (error level only).
+    def docker_errors():
+        rows, trunc = _loki_rows(cfg, _DOCKER_ERR, w, 3000)
+        if trunc:
+            truncated.append("container errors (3000)")
+        data = [(_ts(x), f"{x['labels'].get('host', '?')}/{x['labels'].get('container', '?')}",
+                 x["line"], "error") for x in rows]
+        cl = cluster_lines(data)
+        ev, bg = clusters_to_events(cl, "docker-log", w.seconds, _baseline_counts(cfg, w, cl))
+        r.events.extend(ev)
+        r.background.extend(bg)
+        r.stats.append(f"{len(rows)} container error line(s) → {len(ev) + len(bg)} distinct")
+
+    # 3. Container warnings: volume per container only (some apps warn constantly).
+    def docker_warnings():
+        counts = loki.count_by(cfg.loki, _DOCKER_WARN, w.seconds, by="host,container", now=w.end)
+        if counts:
+            r.stats.append("container warning lines: " + ", ".join(
+                f"{c['labels'].get('host', '?')}/{c['labels'].get('container', '?')} {c['count']:,}"
+                for c in counts[:10]))
+
+    # 4. Host journals (Proxmox nodes etc.): error + warning severities.
+    def journals():
+        rows, trunc = _loki_rows(cfg, _JOURNAL_BAD, w, 3000)
+        if trunc:
+            truncated.append("journal (3000)")
+        data = []
+        for x in rows:
+            lb = x["labels"]
+            sev = lb.get("severity", "")
+            where = f"{lb.get('host', '?')}/{lb.get('unit', '') or 'journal'}"
+            data.append((_ts(x), where, x["line"], "warning" if sev == "warning" else "error"))
+        cl = cluster_lines(data)
+        ev, bg = clusters_to_events(cl, "journal", w.seconds, _baseline_counts(cfg, w, cl))
+        r.events.extend(ev)
+        r.background.extend(bg)
+        r.stats.append(f"{len(rows)} journal error/warning line(s) → {len(ev) + len(bg)} distinct")
+
+    # 5. Syslog / varlogs: the vocabulary tuned for network gear and hosts.
+    def syslog():
+        q = (f'{{job=~"syslog|varlogs"}} |~ `(?i)(?:{loki.NETWORK_LOG_TERMS})` '
+             f'!~ `(?i){loki.NETWORK_LOG_EXCLUDE_TERM}`')
+        rows, trunc = _loki_rows(cfg, q, w, 3000)
+        if trunc:
+            truncated.append("syslog (3000)")
+        data = []
+        for x in rows:
+            line = x["line"]
+            if not loki._NETWORK_LOG_PATTERN.search(line) or loki._NETWORK_LOG_EXCLUDE.search(line):
+                continue
+            host = x["labels"].get("host", "?")
+            data.append((_ts(x), host, strip_syslog_prefix(clean_line(line, 2000), host), ""))
+        cl = cluster_lines(data)
+        ev, bg = clusters_to_events(cl, "syslog", w.seconds, _baseline_counts(cfg, w, cl))
+        r.events.extend(ev)
+        r.background.extend(bg)
+        r.stats.append(f"{len(data)} flagged syslog line(s) → {len(ev) + len(bg)} distinct")
+
+    # 6. Pi-hole.
+    def pihole():
+        q = (f'{{job="pihole"}} |~ `(?i)(?:{loki.PIHOLE_LOG_TERMS})` '
+             f'!~ `dnsmasq\\[\\d+\\]: (?:query|forwarded|reply|cached|gravity blocked|regex blocked'
+             f'|exactly blocked|special domain|/etc/hosts|Apple iCloud)`')
+        rows, trunc = _loki_rows(cfg, q, w, 2000)
+        if trunc:
+            truncated.append("pihole (2000)")
+        data = [(_ts(x), f"{x['labels'].get('host', '?')}/pihole", x["line"], "") for x in rows
+                if loki._PIHOLE_LOG_PATTERN.search(x["line"])]
+        cl = cluster_lines(data)
+        ev, bg = clusters_to_events(cl, "pihole", w.seconds, _baseline_counts(cfg, w, cl))
+        r.events.extend(ev)
+        r.background.extend(bg)
+        r.stats.append(f"{len(data)} flagged Pi-hole line(s) → {len(ev) + len(bg)} distinct")
+
+    for label, fn in [("volume", volume), ("docker errors", docker_errors),
+                      ("docker warnings", docker_warnings), ("journal", journals),
+                      ("syslog", syslog), ("pihole", pihole)]:
+        run(label, fn)
+    if truncated:
+        r.notes.append("hit the line cap (newest lines kept, oldest dropped): " + ", ".join(truncated)
+                       + ". Narrow --hours, or use `atc logs` on the host.")
+    if errors:
+        r.error = "; ".join(errors)
+    return r
+
+
+def collect_proxmox(cfg, w: Window) -> SourceResult:
     from proxmoxer import ProxmoxAPI
 
-    targets: list[tuple[str, str, str | None]] = []  # (name, host, user)
-
-    # Discover Proxmox nodes
+    r = SourceResult("proxmox")
     try:
         px = ProxmoxAPI(
-            cfg.proxmox.host,
-            port=cfg.proxmox.port,
-            user=cfg.proxmox.user,
-            token_name=cfg.proxmox.token_name,
-            token_value=cfg.proxmox.token_value,
-            verify_ssl=cfg.proxmox.verify_ssl,
-            timeout=10,
+            cfg.proxmox.host, port=cfg.proxmox.port, user=cfg.proxmox.user,
+            token_name=cfg.proxmox.token_name, token_value=cfg.proxmox.token_value,
+            verify_ssl=cfg.proxmox.verify_ssl, timeout=10,
         )
+        now = time.time()
         for node in px.nodes.get():
-            node_name = node["node"]
-            host = cfg.ssh.node_host(node_name)
-            targets.append((node_name, host, None))
-    except Exception:
-        pass
-
-    # Extra configured SSH hosts
-    for h in cfg.blackbox.ssh_hosts:
-        targets.append((h.name, h.host, h.user or None))
-
-    tasks = [
-        _collect_host_journal(name, host, user, cfg.ssh, window_hours)
-        for name, host, user in targets
-    ]
-    return list(await asyncio.gather(*tasks))
-
-
-_ERROR_PATTERN = re.compile(
-    r"\b(error|err|critical|crit|fatal|panic|exception|traceback|stderr"
-    r"|unhandled|segfault|oom|killed|abort)\b",
-    re.IGNORECASE,
-)
-
-
-def _log_has_errors(text: str) -> bool:
-    """Return True if any line in `text` looks like an application error."""
-    for line in text.splitlines():
-        if _ERROR_PATTERN.search(line):
-            return True
-    return False
-
-
-async def _collect_portainer(cfg, window_hours: int, all_containers: bool) -> list[BBDockerEnv]:
-    from lib.portainer import (
-        fetch_container_events,
-        fetch_container_logs,
-        fetch_containers,
-        fetch_environments,
-        outages_from_events,
-    )
-
-    since_seconds = window_hours * 3600
-    envs = fetch_environments(cfg.portainer)
-
-    async def _process_env(env) -> BBDockerEnv:
-        bb_env = BBDockerEnv(name=env.name)
-        if env.status != 1:
-            bb_env.error = "environment inactive"
-            return bb_env
-        try:
-            containers = fetch_containers(cfg.portainer, env.id, env.name, all_containers=True)
-        except Exception as e:
-            bb_env.error = str(e)
-            return bb_env
-
-        # Container outage detection via Docker events
-        try:
-            events = fetch_container_events(cfg.portainer, env.id, since_seconds=since_seconds)
-            for o in outages_from_events(env.name, events):
-                dur = f"{o.duration_min}m" if o.ended_at != "ongoing" else "ONGOING"
-                code = f" exit={o.exit_code}" if o.exit_code and o.exit_code != "0" else ""
-                bb_env.outages.append(
-                    f"[{o.started_at[:19]}] {o.container_name}: DOWN for {dur}{code}"
-                )
-        except Exception as e:
-            bb_env.outages.append(f"[event fetch failed: {e}]")
-
-        for c in containers:
-            health_tag   = f" [{c.health}]" if c.health else ""
-            restart_tag  = " [recent-restart]" if (c.state == "running" and c.started_within(since_seconds)) else ""
-            bb_env.containers.append(
-                f"  {c.name:<40} {c.state:<12}{health_tag}{restart_tag}  {c.status}"
-            )
-
-            # Always fetch logs within the window for every container.
-            # Include in the dump if: bad state, recent restart, errors in output, or --all-containers.
-            try:
-                log_text = fetch_container_logs(
-                    cfg.portainer, env.id, c.id, since_seconds=since_seconds
-                )
-            except Exception as e:
-                bb_env.logs[c.name] = f"[log fetch failed: {e}]"
+            name = node["node"]
+            status = node.get("status", "unknown")
+            up = int(node.get("uptime") or 0)
+            r.state.append(f"{name}: {status}" + (f", up {fmt_duration(up)}" if up else ""))
+            if status != "online":
+                r.events.append(Event(ts=w.end, source="proxmox", where=name, sev="crit",
+                                      what=f"node {status} (at collection time)"))
+            if up:
+                boot = now - up
+                if w.start <= boot <= w.end:
+                    r.events.append(Event(ts=boot, source="proxmox", where=name, sev="crit",
+                                          what="node booted (reboot or power loss)"))
+        n_tasks = 0
+        for t in px.cluster.tasks.get():
+            st = int(t.get("starttime", 0))
+            if not (w.start <= st <= w.end):
                 continue
-
-            if not log_text.strip():
-                continue
-
-            if all_containers or c.needs_attention or c.started_within(since_seconds) or _log_has_errors(log_text):
-                bb_env.logs[c.name] = log_text
-
-        return bb_env
-
-    tasks = [_process_env(env) for env in envs]
-    return list(await asyncio.gather(*tasks))
-
-
-def _collect_homeassistant(cfg, window_hours: int) -> BBHomeAssistant:
-    from datetime import datetime, timedelta
-
-    from lib.ha import get_diagnostics
-
-    result = BBHomeAssistant()
-    try:
-        since = (datetime.now(UTC) - timedelta(hours=window_hours)).isoformat()
-        result.error_log = get_diagnostics(cfg.ha, since_iso=since)
+            n_tasks += 1
+            status = t.get("status", "")
+            if status not in ("OK", ""):
+                what = f"task {t.get('type', '?')} {t.get('id', '')} failed: {status}".replace("  ", " ")
+                r.events.append(Event(ts=st, source="proxmox", where=t.get("node", "?"), sev="warn", what=what))
+        r.stats.append(f"{n_tasks} cluster task(s) started in window")
+        r.notes.append("Proxmox only keeps a recent task list; node boots older than the last boot are not visible.")
     except Exception as e:
-        result.error = str(e)
-    return result
+        r.error = str(e)
+    return r
 
 
-_SKIP_ALERTS = {"Watchdog", "NoAlertsFiring", "DeadMansSwitch"}
+def collect_homeassistant(cfg, w: Window, burst_entities: int = 8, bucket_s: int = 120) -> SourceResult:
+    from lib.ha import fetch_logbook, fetch_persistent_notifications
 
-
-def _collect_prometheus(
-    prometheus_url: str, verify_ssl: bool = False, window_hours: int = 2
-) -> BBPrometheus:
-    """Currently-active alerts (with annotations) plus anything that fired and
-    already resolved within the lookback window — `/api/v1/alerts` alone is a
-    point-in-time snapshot and misses alerts that cleared before this ran."""
-    result = BBPrometheus()
-    active_by_key: dict[tuple[str, str], dict] = {}
-
+    r = SourceResult("home-assistant")
     try:
-        with httpx.Client(verify=verify_ssl, timeout=10) as client:
-            r = client.get(f"{prometheus_url}/api/v1/alerts")
-            if not r.is_success:
-                result.error = f"HTTP {r.status_code}"
-                return result
-            data = r.json().get("data", {}).get("alerts", [])
-            for alert in data:
-                if alert.get("state") not in ("firing", "pending"):
-                    continue
-                labels = alert.get("labels", {})
-                name = labels.get("alertname", "?")
-                if name in _SKIP_ALERTS:
-                    continue
-                annotations = alert.get("annotations", {})
-                severity = labels.get("severity", "")
-                summary = annotations.get("summary", annotations.get("description", ""))
-                state = alert.get("state", "")
-                active_at = alert.get("activeAt", "")[:19]
-                instance = labels.get("instance", "")
-                active_by_key[(name, instance)] = {
-                    "active_at": active_at,
-                    "severity": severity,
-                    "summary": summary,
-                    "state": state,
-                }
-                result.firing_alerts.append(
-                    f"[{active_at}] {name} ({severity}) [{state}]"
-                    + (f" — {summary}" if summary else "")
-                )
-
-            # Historical pass: anything that fired at any point in the window,
-            # via a range query over the ALERTS metric (survives resolution).
-            import time as _time
-
-            now = _time.time()
-            start = now - (window_hours * 3600)
-            rr = client.get(
-                f"{prometheus_url}/api/v1/query_range",
-                params={
-                    "query": 'ALERTS{alertstate="firing"}',
-                    "start": str(start),
-                    "end": str(now),
-                    "step": "60",
-                },
-            )
-            if rr.is_success:
-                rdata = rr.json().get("data", {}).get("result", [])
-                for series in rdata:
-                    labels = series.get("metric", {})
-                    name = labels.get("alertname", "?")
-                    if name in _SKIP_ALERTS:
-                        continue
-                    instance = labels.get("instance", "")
-                    key = (name, instance)
-                    if key in active_by_key:
-                        continue  # already reported as currently active above
-                    values = series.get("values", [])
-                    if not values:
-                        continue
-                    first_ts = float(values[0][0])
-                    last_ts = float(values[-1][0])
-                    from datetime import datetime as _dt
-
-                    first_iso = _dt.fromtimestamp(first_ts, tz=UTC).isoformat()[:19]
-                    last_iso = _dt.fromtimestamp(last_ts, tz=UTC).isoformat()[:19]
-                    severity = labels.get("severity", "")
-                    result.firing_alerts.append(
-                        f"[{first_iso} → {last_iso}] {name} ({severity}) [resolved — "
-                        f"fired within last {window_hours}h, cleared before this scan]"
-                    )
+        start_iso = datetime.fromtimestamp(w.start, UTC).isoformat()
+        end_iso = datetime.fromtimestamp(w.end, UTC).isoformat()
+        entries = fetch_logbook(cfg.ha, start_iso, end_iso)
     except Exception as e:
-        result.error = str(e)
-    return result
+        r.error = str(e)
+        return r
 
+    buckets: dict[int, set[str]] = {}
+    flappers: dict[str, int] = {}
+    for e in entries:
+        try:
+            ts = datetime.fromisoformat(e.get("when", "")).timestamp()
+        except ValueError:
+            continue
+        domain = e.get("domain") or ""
+        name = e.get("name") or e.get("entity_id") or "?"
+        if domain == "homeassistant":
+            r.events.append(Event(ts=ts, source="home-assistant", where="core", sev="warn",
+                                  what=f"Home Assistant {e.get('message', 'event')}"))
+        if e.get("state") in ("unavailable", "unknown"):
+            buckets.setdefault(int(ts // bucket_s), set()).add(name)
+            flappers[name] = flappers.get(name, 0) + 1
 
-def _collect_loki(cfg, window_hours: int) -> BBLoki:
-    from lib.loki import count_over_window, fetch_network_events, fetch_pihole_events
-
-    result = BBLoki()
-    window_minutes = window_hours * 60
-
+    chronic = {n for n, c in flappers.items() if c >= 4}  # flap all the time (TVs, printers)
+    for b, all_ents in sorted(buckets.items()):
+        ents = all_ents - chronic
+        if len(ents) >= burst_entities:
+            shown = ", ".join(sorted(ents)[:8]) + (f", +{len(ents) - 8} more" if len(ents) > 8 else "")
+            r.events.append(Event(ts=b * bucket_s, source="home-assistant", where="entities", sev="warn",
+                                  count=len(ents),
+                                  what=f"{len(ents)} entities went unavailable within {bucket_s // 60} min: {shown}"))
+    r.stats.append(f"{len(entries)} logbook entries; {sum(flappers.values())} unavailable/unknown transitions "
+                   f"across {len(flappers)} entities")
+    top = sorted(flappers.items(), key=lambda kv: -kv[1])[:8]
+    if top:
+        r.stats.append("most unavailable: " + ", ".join(f"{n} ×{c}" for n, c in top))
     try:
-        result.syslog_lines_scanned = count_over_window(cfg.loki, '{job="syslog"}', window_minutes)
-        for ts, host, line in fetch_network_events(cfg.loki, window_minutes):
-            prefix = f"{host}: " if host else ""
-            result.syslog_events.append(f"[{ts}] {prefix}{line.strip()}")
-        result.syslog_events = result.syslog_events[:300]
+        for n in fetch_persistent_notifications(cfg.ha):
+            r.state.append(f"notification: {n['title']}: {clean_line(n['message'], 160)}")
     except Exception as e:
-        result.error = f"syslog query failed: {e}"
-
-    try:
-        result.pihole_lines_scanned = count_over_window(cfg.loki, '{job="pihole"}', window_minutes)
-        for ts, host, line in fetch_pihole_events(cfg.loki, window_minutes):
-            prefix = f"{host}: " if host else ""
-            result.pihole_events.append(f"[{ts}] {prefix}{line.strip()}")
-        result.pihole_events = result.pihole_events[:300]
-    except Exception as e:
-        if result.error:
-            result.error += f"; pihole query failed: {e}"
-        else:
-            result.error = f"pihole query failed: {e}"
-
-    return result
+        r.notes.append(f"persistent notifications unavailable: {e}")
+    return r
 
 
-def _fmt_duration(seconds: int) -> str:
-    if seconds <= 0:
-        return "0s"
-    days, rem = divmod(seconds, 86400)
-    hours, rem = divmod(rem, 3600)
-    minutes, _ = divmod(rem, 60)
-    parts = []
-    if days:
-        parts.append(f"{days}d")
-    if hours:
-        parts.append(f"{hours}h")
-    if minutes and not days:
-        parts.append(f"{minutes}m")
-    return " ".join(parts) or "<1m"
-
-
-def _collect_unifi(cfg, window_hours: int) -> BBUniFi:
-    import time
-
+def collect_unifi(cfg, w: Window) -> SourceResult:
     from lib.unifi import fetch_devices
 
-    result = BBUniFi()
+    r = SourceResult("unifi")
     try:
         devices = fetch_devices(cfg.unifi, site=cfg.unifi.site)
     except Exception as e:
-        result.error = str(e)
-        return result
-
-    now = int(time.time())
-    since = now - (window_hours * 3600)
-
+        r.error = str(e)
+        return r
+    now = time.time()
     for d in devices:
-        state_tag = "up" if d.state == 1 else f"DOWN(state={d.state})"
-        uplink = f" ← {d.uplink_device_name}" if d.uplink_device_name else ""
-        result.devices.append(
-            f"  {d.name:<20} {d.type:<5} {d.model:<10} v{d.version:<14} {state_tag:<14}"
-            f" up {_fmt_duration(d.uptime)}{uplink}"
-        )
-
+        up = int(d.uptime or 0)
+        r.state.append(f"{d.name} ({d.model} v{d.version}): {'up' if d.state == 1 else f'DOWN state={d.state}'}"
+                       + (f", up {fmt_duration(up)}" if up else ""))
+        boot = now - up if up else (d.startup_timestamp or 0)
+        if boot and w.start <= boot <= w.end:
+            fw = ""
+            if d.previous_firmware_version and d.previous_firmware_version != d.version:
+                fw = f" — firmware {d.previous_firmware_version} → {d.version}"
+            r.events.append(Event(ts=boot, source="unifi", where=d.name, sev="crit",
+                                  what=f"device booted ({d.model}){fw}"))
         if d.state != 1:
-            result.offline_devices.append(f"{d.name} ({d.model}) — state={d.state}")
+            r.events.append(Event(ts=w.end, source="unifi", where=d.name, sev="crit",
+                                  what=f"device not connected (state={d.state}, at collection time)"))
+    r.notes.append("UniFi only reports each device's last boot; earlier reboots show up in syslog instead.")
+    return r
 
-        boot_time = now - d.uptime if d.uptime else d.startup_timestamp
-        if boot_time and boot_time >= since:
-            boot_iso = datetime.fromtimestamp(boot_time, tz=UTC).isoformat()[:19]
-            result.recent_reboots.append(
-                f"[{boot_iso}] {d.name} ({d.model}) rebooted — up {_fmt_duration(d.uptime)}{uplink}"
+
+def collect_uptimekuma(cfg, w: Window) -> SourceResult:
+    from lib.uptimekuma import fetch_monitors, fetch_outages, status_label
+
+    r = SourceResult("uptime-kuma")
+    try:
+        mons = fetch_monitors(cfg.uptimekuma)
+        down = [m for m in mons if m.status != 1]
+        r.state.append(f"{len(mons)} monitors, {len(down)} not up")
+        for m in down:
+            label, _ = status_label(m.status)
+            r.state.append(f"{m.name}: {label} (24h uptime {m.uptime_24h * 100:.0f}%)")
+    except Exception as e:
+        r.error = f"monitors: {e}"
+    try:
+        outs = fetch_outages(cfg.uptimekuma, limit=500)
+        if not outs:
+            r.notes.append(
+                "no outage history: Uptime Kuma only exposes heartbeats through a public status "
+                f"page (slug '{cfg.uptimekuma.slug}' not found) or Prometheus. Add Kuma's /metrics as a "
+                "Prometheus scrape job and blackbox reads monitor_status history automatically."
             )
+        for o in outs:
+            try:
+                ts = datetime.fromisoformat(o.started_at.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                continue
+            if not (w.start <= ts <= w.end):
+                continue
+            end = None
+            if o.ended_at != "ongoing":
+                try:
+                    end = datetime.fromisoformat(o.ended_at.replace("Z", "+00:00")).timestamp()
+                except ValueError:
+                    end = None
+            r.events.append(Event(ts=ts, end=end, source="uptime-kuma", where=o.monitor_name, sev="crit",
+                                  what="monitor DOWN" + (f": {clean_line(o.error_msg, 120)}" if o.error_msg else "")))
+    except Exception as e:
+        r.error = (r.error + "; " if r.error else "") + f"outage history: {e}"
+    return r
 
-        if d.previous_firmware_version and d.previous_firmware_version != d.version and boot_time >= since:
-            boot_iso = datetime.fromtimestamp(boot_time, tz=UTC).isoformat()[:19]
-            dur = f" ({d.upgrade_duration}s)" if d.upgrade_duration else ""
-            result.firmware_updates.append(
-                f"[{boot_iso}] {d.name} ({d.model}): {d.previous_firmware_version} → {d.version}{dur}"
-            )
 
-    return result
+def collect_docker_state(cfg, w: Window, loki_hosts: set[str], all_containers: bool = False) -> SourceResult:
+    """Current container state, plus window-bounded logs for environments whose
+    containers are NOT shipped to Loki (Loki already covers the rest)."""
+    from lib.portainer import fetch_container_logs, fetch_containers, fetch_environments
+
+    r = SourceResult("docker")
+    try:
+        envs = fetch_environments(cfg.portainer)
+    except Exception as e:
+        r.error = str(e)
+        return r
+    since_start = max(0, w.collected_at - w.start)
+    for env in envs:
+        if env.status != 1:
+            r.state.append(f"{env.name}: environment inactive")
+            continue
+        try:
+            ctrs = fetch_containers(cfg.portainer, env.id, env.name, all_containers=True)
+        except Exception as e:
+            r.state.append(f"{env.name}: error {e}")
+            continue
+        flagged = [c for c in ctrs if c.needs_attention
+                   or (w.is_live and c.started_within(int(since_start)))]
+        running = sum(1 for c in ctrs if c.state == "running")
+        r.state.append(f"{env.name}: {running}/{len(ctrs)} running" +
+                       (" — " + "; ".join(f"{c.name} {c.state}{' ' + c.health if c.health else ''} ({c.status})"
+                                          for c in flagged[:15]) if flagged else ""))
+        covered = any(h and h.lower() in env.name.lower() for h in loki_hosts)
+        if covered:
+            continue
+        targets = ctrs if all_containers else flagged
+        rows = []
+        for c in targets:
+            text = fetch_container_logs(cfg.portainer, env.id, c.id, since_seconds=w.seconds,
+                                        tail=300, until_ts=w.end)
+            for line in text.splitlines():
+                parts = line.split(" ", 1)
+                if len(parts) == 2 and _ERRORISH.search(parts[1]) and not _INFOISH.search(parts[1]):
+                    try:
+                        ts = datetime.fromisoformat(parts[0][:26].rstrip("Z") + "+00:00").timestamp()
+                    except ValueError:
+                        ts = w.end
+                    rows.append((ts, f"{env.name}/{c.name}", parts[1], "error"))
+        if targets:
+            ev, bg = clusters_to_events(cluster_lines(rows), "docker-log", w.seconds)
+            r.events.extend(ev)
+            r.background.extend(bg)
+            r.notes.append(f"{env.name} is not in Loki: read logs of {len(targets)} container(s) via Portainer "
+                           "(only containers that still exist).")
+    r.notes.append("Container state is current, not incident-time. Restart history comes from Prometheus "
+                   "(cAdvisor) and container logs from Loki. Docker's own event history is useless here: "
+                   "it keeps 256 events and health checks fill that in about two minutes.")
+    return r
+
+
+def ssh_user_for(name: str, explicit: str | None, ssh_cfg) -> str | None:
+    """Configured user, else the guest user from ssh.guest_users, else default."""
+    return explicit or ssh_cfg.guest_user(name) or None
+
+
+_LOGIN_REFUSED = re.compile(r"please login as the user|this account is currently not available", re.IGNORECASE)
+
+
+async def collect_ssh(cfg, w: Window, loki_journal_hosts: set[str]) -> SourceResult:
+    """journalctl over SSH, only for hosts whose logs Loki doesn't already have."""
+    from lib.ssh import run_command
+
+    r = SourceResult("ssh-journal")
+    targets: list[tuple[str, str, str | None]] = []
+    try:
+        from proxmoxer import ProxmoxAPI
+        px = ProxmoxAPI(cfg.proxmox.host, port=cfg.proxmox.port, user=cfg.proxmox.user,
+                        token_name=cfg.proxmox.token_name, token_value=cfg.proxmox.token_value,
+                        verify_ssl=cfg.proxmox.verify_ssl, timeout=10)
+        for node in px.nodes.get():
+            targets.append((node["node"], cfg.ssh.node_host(node["node"]), None))
+    except Exception:
+        pass
+    for h in cfg.blackbox.ssh_hosts:
+        targets.append((h.name, h.host, ssh_user_for(h.name, h.user, cfg.ssh)))
+
+    covered = {h.lower() for h in loki_journal_hosts}
+    todo = [t for t in targets if t[0].lower() not in covered]
+    skipped = [t[0] for t in targets if t[0].lower() in covered]
+    if skipped:
+        r.stats.append("skipped (journal already in Loki): " + ", ".join(skipped))
+    if not todo:
+        return r
+
+    cmd = (f"journalctl -p warning --since '@{int(w.start)}' --until '@{int(w.end)}' "
+           f"--no-pager -q -o short-unix 2>/dev/null | tail -n 2000")
+
+    async def one(name, host, user):
+        res = await run_command(host, cmd, cfg.ssh, user=user)
+        out = (res.stdout or "") + (res.stderr or "")
+        if _LOGIN_REFUSED.search(out):
+            return name, None, f"login refused for user {user or cfg.ssh.default_user!r}: {clean_line(out, 120)}"
+        if not res.success and not res.stdout:
+            return name, None, res.stderr or "command failed"
+        return name, res.stdout, ""
+
+    results = await asyncio.gather(*(one(*t) for t in todo))
+    rows = []
+    errs = []
+    for name, text, err in results:
+        if err:
+            errs.append(f"{name}: {err}")
+            continue
+        for line in (text or "").splitlines():
+            parts = line.split(" ", 1)
+            try:
+                ts = float(parts[0])
+            except (ValueError, IndexError):
+                continue
+            rows.append((ts, name, parts[1] if len(parts) > 1 else "", ""))
+    ev, bg = clusters_to_events(cluster_lines(rows), "journal", w.seconds)
+    r.events.extend(ev)
+    r.background.extend(bg)
+    r.stats.append(f"read journals over SSH: {', '.join(n for n, _, e in results if not e) or 'none'}")
+    if errs:
+        r.error = "; ".join(errs)
+    return r
+
+
+def _loki_hosts(cfg, w: Window) -> tuple[set[str], set[str]]:
+    """(hosts with journal/varlogs in Loki, hosts with docker logs in Loki)."""
+    from lib.loki import count_by
+
+    try:
+        rows = count_by(cfg.loki, '{job=~"journal|varlogs|docker"}', w.seconds, by="host,job", now=w.end)
+    except Exception:
+        return set(), set()
+    journal = {x["labels"].get("host", "") for x in rows if x["labels"].get("job") in ("journal", "varlogs")}
+    docker = {x["labels"].get("host", "") for x in rows if x["labels"].get("job") == "docker"}
+    return journal - {""}, docker - {""}
 
 
 # ── Orchestration ─────────────────────────────────────────────────────────────
 
-async def collect_all(
-    cfg: Config,
-    window_hours: int = 2,
-    all_containers: bool = False,
-    prometheus_url: str = "",
-    prometheus_verify_ssl: bool = False,
-) -> BlackboxDump:
-    """Collect diagnostics from all configured sources in parallel."""
-    now = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
-    dump = BlackboxDump(collected_at=now, window_hours=window_hours)
+async def collect_all(cfg: Config, window: Window, all_containers: bool = False) -> BlackboxDump:
+    """Collect every configured source for the window, in parallel."""
+    dump = BlackboxDump(window=window)
+    loop = asyncio.get_running_loop()
 
-    async def _wrap_sync(fn, *args):
-        return await asyncio.get_event_loop().run_in_executor(None, fn, *args)
+    def bg(fn, *args):
+        return loop.run_in_executor(None, fn, *args)
 
-    tasks = {}
+    loki_journal, loki_docker = (await bg(_loki_hosts, cfg, window)) if cfg.loki else (set(), set())
 
-    if cfg.uptimekuma:
-        tasks["uk"] = asyncio.create_task(_wrap_sync(_collect_uptimekuma, cfg))
-
-    tasks["proxmox"] = asyncio.create_task(_wrap_sync(_collect_proxmox, cfg, window_hours))
-    tasks["ssh"] = asyncio.create_task(_collect_all_ssh(cfg, window_hours))
-
-    if cfg.portainer:
-        tasks["portainer"] = asyncio.create_task(
-            _collect_portainer(cfg, window_hours, all_containers)
-        )
-
-    if cfg.ha:
-        tasks["ha"] = asyncio.create_task(_wrap_sync(_collect_homeassistant, cfg, window_hours))
-
-    if prometheus_url:
-        tasks["prometheus"] = asyncio.create_task(
-            _wrap_sync(_collect_prometheus, prometheus_url, prometheus_verify_ssl, window_hours)
-        )
-
+    jobs: list[tuple[str, asyncio.Future]] = []
+    if cfg.prometheus:
+        jobs.append(("prometheus", bg(collect_prometheus, cfg, window)))
     if cfg.loki:
-        tasks["loki"] = asyncio.create_task(_wrap_sync(_collect_loki, cfg, window_hours))
-
+        jobs.append(("loki", bg(collect_loki, cfg, window)))
+    jobs.append(("proxmox", bg(collect_proxmox, cfg, window)))
+    if cfg.ha:
+        jobs.append(("home-assistant", bg(collect_homeassistant, cfg, window)))
     if cfg.unifi:
-        tasks["unifi"] = asyncio.create_task(_wrap_sync(_collect_unifi, cfg, window_hours))
+        jobs.append(("unifi", bg(collect_unifi, cfg, window)))
+    if cfg.uptimekuma:
+        jobs.append(("uptime-kuma", bg(collect_uptimekuma, cfg, window)))
+    if cfg.portainer:
+        jobs.append(("docker", bg(collect_docker_state, cfg, window, loki_docker, all_containers)))
+    jobs.append(("ssh-journal", asyncio.ensure_future(collect_ssh(cfg, window, loki_journal))))
 
-    results = await asyncio.gather(*tasks.values(), return_exceptions=True)
-    result_map = dict(zip(tasks.keys(), results))
-
-    if "uk" in result_map:
-        v = result_map["uk"]
-        dump.uptime_kuma = v if isinstance(v, BBUptimeKuma) else BBUptimeKuma(error=str(v))
-
-    v = result_map.get("proxmox")
-    dump.proxmox = v if isinstance(v, BBProxmox) else BBProxmox(error=str(v))
-
-    v = result_map.get("ssh")
-    dump.ssh_hosts = v if isinstance(v, list) else []
-
-    if "portainer" in result_map:
-        v = result_map["portainer"]
-        dump.docker_envs = v if isinstance(v, list) else []
-
-    if "ha" in result_map:
-        v = result_map["ha"]
-        dump.homeassistant = v if isinstance(v, BBHomeAssistant) else BBHomeAssistant(error=str(v))
-
-    if "prometheus" in result_map:
-        v = result_map["prometheus"]
-        dump.prometheus = v if isinstance(v, BBPrometheus) else BBPrometheus(error=str(v))
-
-    if "loki" in result_map:
-        v = result_map["loki"]
-        dump.loki = v if isinstance(v, BBLoki) else BBLoki(error=str(v))
-
-    if "unifi" in result_map:
-        v = result_map["unifi"]
-        dump.unifi = v if isinstance(v, BBUniFi) else BBUniFi(error=str(v))
-
+    results = await asyncio.gather(*(f for _, f in jobs), return_exceptions=True)
+    for (name, _), res in zip(jobs, results, strict=True):
+        if isinstance(res, SourceResult):
+            dump.sources.append(res)
+        else:
+            dump.sources.append(SourceResult(name, error=f"collector crashed: {res!r}"))
     return dump
 
 
-# ── Renderer ──────────────────────────────────────────────────────────────────
+# ── Rendering ─────────────────────────────────────────────────────────────────
 
-_SEP = "━" * 72
-
-
-def _section(title: str) -> str:
-    return f"\n{_SEP}\n{title}\n{_SEP}\n"
+TIMELINE_CAP = 250
 
 
-def render_dump(dump: BlackboxDump) -> str:
-    lines: list[str] = []
+def _tz_label(w: Window) -> str:
+    d = datetime.fromtimestamp(w.end, w.tz)
+    name = getattr(w.tz, "key", None) or d.tzname() or "local"
+    off = d.strftime("%z")
+    return f"{name} (UTC{off[:3]}:{off[3:]})"
 
-    # Header
-    lines.append(f"# Blackbox Dump — {dump.collected_at}")
-    lines.append(f"# Window: {dump.window_hours}h")
-    lines.append("")
 
-    # Summary
-    lines.append(_section("SUMMARY"))
-    if dump.uptime_kuma:
-        if dump.uptime_kuma.error:
-            lines.append(f"  Uptime Kuma : ERROR — {dump.uptime_kuma.error}")
-        else:
-            down = len(dump.uptime_kuma.down_monitors)
-            outages = len(dump.uptime_kuma.outages)
-            lines.append(f"  Uptime Kuma : {down} monitor(s) DOWN, {outages} recent outage(s)")
-    if dump.proxmox:
-        if dump.proxmox.error:
-            lines.append(f"  Proxmox     : ERROR — {dump.proxmox.error}")
-        else:
-            lines.append(
-                f"  Proxmox     : {len(dump.proxmox.offline_nodes)} offline node(s),"
-                f" {len(dump.proxmox.failed_tasks)} failed task(s)"
-            )
-    if dump.ssh_hosts:
-        lines.append(f"  SSH hosts   : {len(dump.ssh_hosts)} host(s) polled")
-    if dump.docker_envs:
-        total_c = sum(len(e.containers) for e in dump.docker_envs)
-        total_o = sum(len(e.outages) for e in dump.docker_envs)
-        total_l = sum(len(e.logs) for e in dump.docker_envs)
-        lines.append(
-            f"  Docker      : {len(dump.docker_envs)} env(s),"
-            f" {total_c} container(s), {total_o} outage(s), {total_l} log(s) captured"
-        )
-    if dump.homeassistant:
-        if dump.homeassistant.error:
-            lines.append(f"  HA          : ERROR — {dump.homeassistant.error}")
-        else:
-            lines.append("  HA          : error log captured")
-    if dump.prometheus:
-        if dump.prometheus.error:
-            lines.append(f"  Prometheus  : ERROR — {dump.prometheus.error}")
-        else:
-            lines.append(f"  Prometheus  : {len(dump.prometheus.firing_alerts)} firing alert(s)")
-    if dump.loki:
-        if dump.loki.error:
-            lines.append(f"  Loki        : ERROR — {dump.loki.error}")
-        else:
-            lines.append(
-                f"  Loki        : {len(dump.loki.syslog_events)} syslog event(s)"
-                f" (of {dump.loki.syslog_lines_scanned} scanned),"
-                f" {len(dump.loki.pihole_events)} pihole event(s)"
-                f" (of {dump.loki.pihole_lines_scanned} scanned)"
-            )
-    if dump.unifi:
-        if dump.unifi.error:
-            lines.append(f"  UniFi       : ERROR — {dump.unifi.error}")
-        else:
-            lines.append(
-                f"  UniFi       : {len(dump.unifi.devices)} device(s),"
-                f" {len(dump.unifi.recent_reboots)} recent reboot(s),"
-                f" {len(dump.unifi.firmware_updates)} firmware update(s),"
-                f" {len(dump.unifi.offline_devices)} offline"
-            )
+def _event_line(e: Event, w: Window) -> str:
+    t = w.fmt(e.ts)
+    if e.end and e.end - e.ts >= 1:
+        t += f" → {w.fmt(e.end)}"
+    rep = f"×{e.count} " if e.count > 1 and not e.what.startswith(f"{e.count} ") else ""
+    return f"- `{t}` **{e.sev.upper()}** {e.source} · {e.where} · {rep}{e.what}"
 
-    # Uptime Kuma
-    if dump.uptime_kuma:
-        lines.append(_section("UPTIME KUMA"))
-        if dump.uptime_kuma.error:
-            lines.append(f"ERROR: {dump.uptime_kuma.error}\n")
-        if dump.uptime_kuma.down_monitors:
-            lines.append("Current DOWN / degraded monitors:")
-            for m in dump.uptime_kuma.down_monitors:
-                lines.append(f"  ✗ {m}")
-        else:
-            lines.append("  All monitors UP.")
-        lines.append("")
-        lines.append("Recent outages (last 10):")
-        if dump.uptime_kuma.outages:
-            for o in dump.uptime_kuma.outages:
-                lines.append(f"  {o}")
-        elif dump.uptime_kuma.outage_note:
-            lines.append(f"  ({dump.uptime_kuma.outage_note})")
-        else:
-            lines.append("  No outages recorded.")
 
-    # Proxmox
-    if dump.proxmox:
-        lines.append(_section("PROXMOX CLUSTER"))
-        if dump.proxmox.error:
-            lines.append(f"ERROR: {dump.proxmox.error}\n")
-        else:
-            if dump.proxmox.offline_nodes:
-                lines.append("Offline nodes:")
-                for n in dump.proxmox.offline_nodes:
-                    lines.append(f"  ✗ {n}")
-            else:
-                lines.append("  All nodes online.")
-            lines.append("")
-            if dump.proxmox.failed_tasks:
-                lines.append(f"Failed tasks in last {dump.window_hours}h:")
-                for t in dump.proxmox.failed_tasks:
-                    lines.append(f"  {t}")
-            else:
-                lines.append(f"  No failed tasks in last {dump.window_hours}h.")
+def select_timeline(events: list[Event], cap: int = TIMELINE_CAP) -> tuple[list[Event], int]:
+    """Keep everything if it fits; otherwise drop info first, then the
+    lowest-severity / smallest clusters. Returned in time order."""
+    if len(events) <= cap:
+        return events, 0
+    ranked = sorted(events, key=lambda e: (SEV_RANK.get(e.sev, 9), -e.count))
+    kept = sorted(ranked[:cap], key=lambda e: e.ts)
+    return kept, len(events) - cap
 
-    # SSH / journalctl
-    for host in dump.ssh_hosts:
-        lines.append(_section(f"HOST: {host.name} ({host.host})"))
-        if host.error:
-            lines.append(f"ERROR: {host.error}")
-        elif host.journal_errors:
-            lines.append(host.journal_errors)
-        else:
-            lines.append("  (no output)")
 
-    # Docker via Portainer
-    for env in dump.docker_envs:
-        lines.append(_section(f"DOCKER ENV: {env.name} (via Portainer)"))
-        if env.error:
-            lines.append(f"ERROR: {env.error}")
-            continue
+def render_markdown(dump: BlackboxDump) -> str:
+    w = dump.window
+    events = dump.all_events()
+    crit = [e for e in events if e.sev == "crit"]
+    warn = [e for e in events if e.sev == "warn"]
+    L: list[str] = []
+    L.append(f"# atc blackbox — {w.fmt(w.start, True)} → {w.fmt(w.end, True)} "
+             f"{datetime.fromtimestamp(w.end, w.tz).year}")
+    L.append("")
+    L.append(f"- Window: {fmt_duration(w.seconds)} — {w.iso(w.start)} → {w.iso(w.end)}")
+    if w.anchor is not None:
+        L.append(f"- Incident time (--at): {w.iso(w.anchor)}")
+    L.append(f"- Collected: {w.iso(w.collected_at)}"
+             + ("" if w.is_live else f" ({fmt_duration(w.collected_at - w.end)} after the window)"))
+    L.append(f"- Times are {_tz_label(w)}. Severity: CRIT = outage signal, WARN = worth a look, INFO = context.")
+    L.append("")
 
-        if env.outages:
-            lines.append(f"Outages in last {dump.window_hours}h:")
-            for o in env.outages:
-                lines.append(f"  ✗ {o}")
-        else:
-            lines.append(f"  No container outages in last {dump.window_hours}h.")
-        lines.append("")
+    L.append("## Verdict")
+    L.append("")
+    if not crit and not warn:
+        L.append("- No critical or warning events in this window.")
+    else:
+        L.append(f"- {len(crit)} critical, {len(warn)} warning event(s) "
+                 f"across {len({e.source for e in crit + warn})} source(s).")
+        for e in sorted(crit, key=lambda e: e.ts)[:8]:
+            L.append(f"  {_event_line(e, w)[2:]}")
+    failed = [s for s in dump.sources if s.error]
+    if failed:
+        L.append(f"- Incomplete: {', '.join(s.name for s in failed)} had collection errors (see the end).")
+    L.append("")
 
-        if env.containers:
-            lines.append("Containers:")
-            lines.append(f"  {'NAME':<40} {'STATE':<12} STATUS")
-            lines.append(f"  {'-'*40} {'-'*12} {'-'*30}")
-            for c in env.containers:
-                lines.append(c)
-        else:
-            lines.append("  No containers found.")
+    L.append("## Timeline")
+    L.append("")
+    shown, dropped = select_timeline(events)
+    if not shown:
+        L.append("- (nothing recorded)")
+    for e in shown:
+        L.append(_event_line(e, w))
+        if e.detail:
+            L.append(f"  - {e.detail}")
+    if dropped:
+        L.append(f"- … {dropped} lower-severity event(s) not shown; all of them are in `-o json`.")
+    L.append("")
 
-        if env.logs:
-            for cname, log_text in env.logs.items():
-                lines.append(f"\n--- Logs: {cname} ---")
-                lines.append(log_text)
+    bgs = dump.all_background()
+    if bgs:
+        L.append("## Background (repeats steadily through the whole window, probably not the trigger)")
+        L.append("")
+        for e in bgs[:40]:
+            span = fmt_duration((e.end or e.ts) - e.ts)
+            every = fmt_duration(((e.end or e.ts) - e.ts) / max(1, e.count - 1)) if e.count > 1 else "-"
+            L.append(f"- ×{e.count} over {span} (about every {every}) {e.source} · {e.where} · {e.what}")
+        if len(bgs) > 40:
+            L.append(f"- … {len(bgs) - 40} more in `-o json`.")
+        L.append("")
 
-    # Home Assistant
-    if dump.homeassistant:
-        lines.append(_section("HOME ASSISTANT ERROR LOG"))
-        if dump.homeassistant.error:
-            lines.append(f"ERROR: {dump.homeassistant.error}")
-        else:
-            lines.append(dump.homeassistant.error_log or "(empty)")
+    L.append("## Sources")
+    L.append("")
+    for s in dump.sources:
+        L.append(f"### {s.name}")
+        n_ev = len(s.events)
+        L.append(f"- {n_ev} event(s) in the timeline" + (f", {len(s.background)} background" if s.background else ""))
+        for line in s.stats:
+            L.append(f"- {line}")
+        for line in s.notes:
+            L.append(f"- note: {line}")
+        if s.state:
+            L.append("- now (collection time, not incident time):")
+            for line in s.state:
+                L.append(f"  - {line}")
+        if s.error:
+            L.append(f"- ERROR: {s.error}")
+        L.append("")
 
-    # Prometheus
-    if dump.prometheus:
-        lines.append(_section("PROMETHEUS ALERTS"))
-        if dump.prometheus.error:
-            lines.append(f"ERROR: {dump.prometheus.error}")
-        elif dump.prometheus.firing_alerts:
-            for a in dump.prometheus.firing_alerts:
-                lines.append(f"  {a}")
-        else:
-            lines.append("  No firing alerts.")
+    if failed:
+        L.append("## Collection problems")
+        L.append("")
+        for s in failed:
+            L.append(f"- {s.name}: {s.error}")
+        L.append("")
+    return "\n".join(L).rstrip() + "\n"
 
-    # Loki — syslog / pihole
-    if dump.loki:
-        lines.append(_section("LOKI — SYSLOG / PIHOLE"))
-        if dump.loki.error:
-            lines.append(f"ERROR: {dump.loki.error}")
-        else:
-            lines.append(
-                f"Syslog events in last {dump.window_hours}h"
-                f" ({dump.loki.syslog_lines_scanned} lines scanned):"
-            )
-            if dump.loki.syslog_events:
-                for s in dump.loki.syslog_events:
-                    lines.append(f"  {s}")
-            else:
-                lines.append("  No flagged syslog events.")
-            lines.append("")
 
-            lines.append(
-                f"Pi-hole events in last {dump.window_hours}h"
-                f" ({dump.loki.pihole_lines_scanned} lines scanned):"
-            )
-            if dump.loki.pihole_events:
-                for p in dump.loki.pihole_events:
-                    lines.append(f"  {p}")
-            else:
-                lines.append("  No flagged pihole events.")
+def to_json(dump: BlackboxDump) -> dict:
+    w = dump.window
 
-    # UniFi Network
-    if dump.unifi:
-        lines.append(_section("UNIFI NETWORK"))
-        if dump.unifi.error:
-            lines.append(f"ERROR: {dump.unifi.error}")
-        else:
-            if dump.unifi.firmware_updates:
-                lines.append(f"Firmware updates in last {dump.window_hours}h:")
-                for u in dump.unifi.firmware_updates:
-                    lines.append(f"  ⬆ {u}")
-            else:
-                lines.append(f"  No firmware updates in last {dump.window_hours}h.")
-            lines.append("")
+    def ev(e: Event) -> dict:
+        d = asdict(e)
+        d["ts"] = w.iso(e.ts)
+        d["end"] = w.iso(e.end) if e.end else None
+        return d
 
-            if dump.unifi.recent_reboots:
-                lines.append(f"Reboots in last {dump.window_hours}h:")
-                for r in dump.unifi.recent_reboots:
-                    lines.append(f"  ↻ {r}")
-            else:
-                lines.append(f"  No device reboots in last {dump.window_hours}h.")
-            lines.append("")
-
-            if dump.unifi.offline_devices:
-                lines.append("Currently offline / not connected:")
-                for o in dump.unifi.offline_devices:
-                    lines.append(f"  ✗ {o}")
-            else:
-                lines.append("  All devices online.")
-            lines.append("")
-
-            if dump.unifi.devices:
-                lines.append("Devices:")
-                for d in dump.unifi.devices:
-                    lines.append(d)
-            else:
-                lines.append("  No devices found.")
-
-    lines.append(f"\n{_SEP}")
-    lines.append(f"# End of blackbox dump — {dump.collected_at}")
-    return "\n".join(lines)
+    events = dump.all_events()
+    return {
+        "window": {
+            "start": w.iso(w.start), "end": w.iso(w.end),
+            "anchor": w.iso(w.anchor) if w.anchor is not None else None,
+            "collected_at": w.iso(w.collected_at), "timezone": _tz_label(w),
+            "seconds": w.seconds,
+        },
+        "verdict": {
+            "crit": sum(1 for e in events if e.sev == "crit"),
+            "warn": sum(1 for e in events if e.sev == "warn"),
+            "info": sum(1 for e in events if e.sev == "info"),
+            "sources_with_errors": [s.name for s in dump.sources if s.error],
+        },
+        "events": [ev(e) for e in events],
+        "background": [ev(e) for e in dump.all_background()],
+        "sources": [
+            {"name": s.name, "stats": s.stats, "notes": s.notes, "state": s.state,
+             "error": s.error, "events": len(s.events), "background": len(s.background)}
+            for s in dump.sources
+        ],
+    }

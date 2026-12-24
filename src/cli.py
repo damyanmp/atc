@@ -5375,157 +5375,111 @@ def cmd_acars(
 
 # ── blackbox ──────────────────────────────────────────────────────────────────
 
-from lib.blackbox import collect_all as _bb_collect, render_dump as _bb_render
+from lib import blackbox as _bb  # noqa: E402  (section-local import, matches the old layout)
+
+
+def _bb_tz(name: str | None):
+    if not name:
+        return datetime.now().astimezone().tzinfo
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        console.print(f"[red]❌  Unknown time zone {rich_escape(name)!s} (use e.g. America/Toronto)[/]")
+        raise typer.Exit(2) from None
 
 
 @app.command("blackbox")
 def cmd_blackbox(
-    hours: int = typer.Option(2, "--hours", help="Lookback window in hours."),
+    at: str | None = typer.Option(
+        None, "--at",
+        help="Incident time to look at: 14:00, 'yesterday 14:00', '2026-12-23 14:00', or 26h (ago). "
+             "Default: now.",
+    ),
+    hours: float = typer.Option(2.0, "--hours", help="How far back from --at (or now) to look."),
+    after: float | None = typer.Option(
+        None, "--after",
+        help="Minutes after --at to include (default 30 with --at, so the recovery is visible; 0 without).",
+    ),
+    tz: str | None = typer.Option(
+        None, "--tz", help="Time zone for reading --at and printing times. Default: this machine's.",
+    ),
+    output: str = typer.Option("md", "-o", "--output", help="md (human/agent readable) or json."),
     all_containers: bool = typer.Option(
-        False,
-        "--all-containers",
-        help="Capture logs for ALL containers, not just unhealthy/exited ones.",
+        False, "--all-containers",
+        help="For Docker hosts not shipped to Loki, read logs of every container, not just problem ones.",
     ),
     out: Path | None = typer.Option(
-        None,
-        "--out",
-        help="Output file path. Default: ./blackbox-YYYYMMDD-HHMMSS.txt in cwd.",
+        None, "--out",
+        help="Output file. '-' prints to stdout. Default: ./blackbox-YYYYMMDD-HHMM.md (or .json).",
     ),
 ) -> None:
-    """Collect a full-stack diagnostic snapshot and write it to a file.
+    """Everything the homelab recorded around an incident, as one timeline.
 
-    Gathers data from Uptime Kuma (outage history), Proxmox, SSH host
-    journals, Portainer Docker environments, Home Assistant error log,
-    Prometheus firing alerts, Loki syslog/pihole log events, and UniFi
-    device reboots/firmware updates — all in parallel.
+    Pulls history from Prometheus (alerts, targets down, reboots, container
+    restarts, OOM, resource peaks), Loki (journals, syslog, container errors,
+    Pi-hole, hosts that went silent), Proxmox, Home Assistant, UniFi and
+    Uptime Kuma, then clusters repeats and writes a single report.
+
+      atc blackbox                         # last 2h
+      atc blackbox --at "yesterday 14:00"  # 12:00 → 14:30 yesterday
+      atc blackbox --at 26h --hours 4 -o json --out -
     """
+    output = output.lower()
+    if output not in ("md", "json"):
+        console.print("[red]❌  -o must be md or json[/]")
+        raise typer.Exit(2)
+    zone = _bb_tz(tz)
+    try:
+        window = _bb.make_window(at, hours, after, zone)
+    except ValueError as e:
+        console.print(f"[red]❌  {rich_escape(str(e))}[/]")
+        raise typer.Exit(2) from None
+
     cfg = _load()
-
+    to_stdout = out is not None and str(out) == "-"
     if out is None:
-        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-        out = Path.cwd() / f"blackbox-{ts}.txt"
+        stamp = datetime.fromtimestamp(window.end, zone).strftime("%Y%m%d-%H%M")
+        out = Path.cwd() / f"blackbox-{stamp}.{output}"
 
-    sources: list[str] = ["Proxmox", "SSH hosts"]
-    if cfg.uptimekuma:
-        sources.append("Uptime Kuma")
-    if cfg.portainer:
-        sources.append("Portainer (Docker)")
-    if cfg.ha:
-        sources.append("Home Assistant")
-    if cfg.prometheus:
-        sources.append("Prometheus")
-    if cfg.loki:
-        sources.append("Loki (syslog/pihole)")
-    if cfg.unifi:
-        sources.append("UniFi Network")
-
-    console.print(f"[bold]Collecting blackbox dump[/] (window: {hours}h)")
-    console.print(f"Sources: {', '.join(sources)}")
-    console.print("")
-
-    with console.status("[bold]Collecting from all sources…[/]"):
+    err_console = Console(stderr=True)
+    err_console.print(
+        f"[bold]Blackbox[/] {window.fmt(window.start, True)} → {window.fmt(window.end, True)} "
+        f"({_bb.fmt_duration(window.seconds)})"
+    )
+    with err_console.status("[bold]Collecting from all sources…[/]"):
         try:
-            dump = asyncio.run(
-                _bb_collect(
-                    cfg,
-                    window_hours=hours,
-                    all_containers=all_containers,
-                    prometheus_url=cfg.prometheus.base_url if cfg.prometheus else "",
-                )
-            )
+            dump = asyncio.run(_bb.collect_all(cfg, window, all_containers=all_containers))
         except Exception as e:
-            console.print(f"[red]❌  Collection failed: {e}[/]")
-            raise typer.Exit(1)
+            err_console.print(f"[red]❌  Collection failed: {rich_escape(str(e))}[/]")
+            raise typer.Exit(1) from None
 
-    text = _bb_render(dump)
-
+    text = (
+        _json.dumps(_bb.to_json(dump), indent=2) + "\n" if output == "json" else _bb.render_markdown(dump)
+    )
+    if to_stdout:
+        sys.stdout.write(text)
+        return
     try:
         out.write_text(text, encoding="utf-8")
     except Exception as e:
-        console.print(f"[red]❌  Could not write file: {e}[/]")
-        raise typer.Exit(1)
+        err_console.print(f"[red]❌  Could not write file: {rich_escape(str(e))}[/]")
+        raise typer.Exit(1) from None
 
-    # Print a brief summary to the terminal
-    console.print(f"[green]✔[/]  Dump written → [bold]{out}[/]")
-    console.print("")
-
-    if dump.uptime_kuma:
-        down_count = len(dump.uptime_kuma.down_monitors)
-        outage_count = len(dump.uptime_kuma.outages)
-        color = "red" if down_count else "green"
-        console.print(
-            f"  Uptime Kuma  [{color}]{down_count} monitor(s) DOWN[/], "
-            f"{outage_count} recent outage(s)"
+    events = dump.all_events()
+    n_crit = sum(1 for e in events if e.sev == "crit")
+    n_warn = sum(1 for e in events if e.sev == "warn")
+    color = "red" if n_crit else ("yellow" if n_warn else "green")
+    err_console.print(f"[{color}]{n_crit} critical, {n_warn} warning event(s)[/]")
+    for e in [e for e in events if e.sev == "crit"][:6]:
+        err_console.print(
+            f"  {window.fmt(e.ts)}  {rich_escape(e.source)} · {rich_escape(e.where)} · "
+            f"{rich_escape(e.what[:110])}"
         )
-
-    if dump.proxmox:
-        if dump.proxmox.error:
-            console.print(f"  Proxmox      [yellow]ERROR: {dump.proxmox.error}[/]")
-        else:
-            n_off = len(dump.proxmox.offline_nodes)
-            n_fail = len(dump.proxmox.failed_tasks)
-            color = "red" if n_off or n_fail else "green"
-            console.print(
-                f"  Proxmox      [{color}]{n_off} offline node(s), {n_fail} failed task(s)[/]"
-            )
-
-    for host in dump.ssh_hosts:
-        if host.error:
-            console.print(f"  SSH {host.name:<15} [yellow]ERROR: {host.error}[/]")
-        else:
-            line_count = host.journal_errors.count("\n") + 1 if host.journal_errors.strip() else 0
-            color = "yellow" if line_count else "green"
-            console.print(f"  SSH {host.name:<15} [{color}]{line_count} error line(s)[/]")
-
-    for env in dump.docker_envs:
-        if env.error:
-            console.print(f"  Docker {env.name:<12} [yellow]ERROR: {env.error}[/]")
-        else:
-            attn = sum(1 for c in env.containers if "unhealthy" in c or "exited" in c)
-            color = "red" if attn else "green"
-            console.print(
-                f"  Docker {env.name:<12} [{color}]{len(env.containers)} container(s),"
-                f" {len(env.logs)} log(s) captured[/]"
-            )
-
-    if dump.homeassistant:
-        if dump.homeassistant.error:
-            console.print(f"  HA           [yellow]ERROR: {dump.homeassistant.error}[/]")
-        else:
-            console.print("  HA           [green]error log captured[/]")
-
-    if dump.prometheus:
-        n = len(dump.prometheus.firing_alerts)
-        color = "red" if n else "green"
-        console.print(f"  Prometheus   [{color}]{n} firing alert(s)[/]")
-
-    if dump.loki:
-        if dump.loki.error:
-            console.print(f"  Loki         [yellow]ERROR: {dump.loki.error}[/]")
-        else:
-            n_syslog = len(dump.loki.syslog_events)
-            n_pihole = len(dump.loki.pihole_events)
-            color = "yellow" if n_syslog or n_pihole else "green"
-            console.print(
-                f"  Loki         [{color}]{n_syslog} syslog event(s),"
-                f" {n_pihole} pihole event(s)[/]"
-            )
-
-    if dump.unifi:
-        if dump.unifi.error:
-            console.print(f"  UniFi        [yellow]ERROR: {dump.unifi.error}[/]")
-        else:
-            n_reboot = len(dump.unifi.recent_reboots)
-            n_fw = len(dump.unifi.firmware_updates)
-            n_off = len(dump.unifi.offline_devices)
-            color = "red" if n_off else ("yellow" if n_reboot or n_fw else "green")
-            console.print(
-                f"  UniFi        [{color}]{len(dump.unifi.devices)} device(s),"
-                f" {n_reboot} reboot(s), {n_fw} firmware update(s), {n_off} offline[/]"
-            )
-
-    console.print("")
-    console.print(f"Open: [dim]{out}[/]")
+    broken = [s.name for s in dump.sources if s.error]
+    if broken:
+        err_console.print(f"[yellow]Incomplete: {', '.join(broken)} had errors (listed at the end of the file)[/]")
+    err_console.print(f"[green]✔[/]  Written → [bold]{out}[/]")
 
 
 # ── docker ────────────────────────────────────────────────────────────────────

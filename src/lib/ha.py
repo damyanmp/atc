@@ -171,65 +171,33 @@ def list_updates(cfg: HAConfig, pending_only: bool = True) -> list[HAUpdateEntit
         return entities
 
 
-def get_diagnostics(cfg: HAConfig, since_iso: str = "", tail_lines: int = 150) -> str:
-    """Return HA diagnostic text for the blackbox dump.
+def fetch_logbook(cfg: HAConfig, start_iso: str, end_iso: str = "") -> list[dict]:
+    """Raw logbook entries in [start_iso, end_iso]. Raises on HTTP errors.
 
-    Combines two sources (both gracefully skipped on error):
-      1. Recent logbook entries since `since_iso` (ISO 8601 string).
-      2. Active persistent notifications (user-visible warnings/errors).
-
-    The old /api/error_log endpoint was removed in HA 2023.6+.
+    State-change entries carry the new state in "state" (not "message"); event
+    entries (automation triggered, HA started) carry "message".
     """
-    parts: list[str] = []
+    url = f"{cfg.base_url}/api/logbook/{start_iso}"
+    params = {"end_time": end_iso} if end_iso else None
+    with httpx.Client(verify=cfg.verify_ssl, timeout=30) as client:
+        r = client.get(url, headers=_headers(cfg), params=params)
+        if not r.is_success:
+            raise RuntimeError(f"HA logbook HTTP {r.status_code}: {r.text[:200]}")
+        return r.json() or []
 
+
+def fetch_persistent_notifications(cfg: HAConfig) -> list[dict]:
+    """Active persistent notifications as [{"title", "message"}]."""
     with _client(cfg) as client:
-        h = _headers(cfg)
-
-        # ── Logbook ───────────────────────────────────────────────────────────
-        try:
-            url = f"{cfg.base_url}/api/logbook"
-            if since_iso:
-                url += f"/{since_iso}"
-            r = client.get(url, headers=h)
-            if r.is_success:
-                entries = r.json()
-                if entries:
-                    parts.append(f"Logbook ({len(entries)} entries):")
-                    for e in entries[-tail_lines:]:
-                        when = e.get("when", "")[:19]
-                        name = e.get("name", "")
-                        msg  = e.get("message", "")
-                        domain = e.get("domain", "")
-                        parts.append(f"  [{when}] {domain}/{name}: {msg}")
-                else:
-                    parts.append("Logbook: no entries in window.")
-            else:
-                parts.append(f"Logbook: HTTP {r.status_code}")
-        except Exception as e:
-            parts.append(f"Logbook: error — {e}")
-
-        # ── Persistent notifications ──────────────────────────────────────────
-        try:
-            r = client.get(f"{cfg.base_url}/api/states", headers=h)
-            if r.is_success:
-                notifs = [
-                    s for s in r.json()
-                    if s.get("entity_id", "").startswith("persistent_notification.")
-                    and s.get("state") != "dismissed"
-                ]
-                if notifs:
-                    parts.append(f"\nPersistent notifications ({len(notifs)}):")
-                    for n in notifs:
-                        attrs = n.get("attributes", {})
-                        title = attrs.get("title", n["entity_id"])
-                        msg   = attrs.get("message", "")
-                        parts.append(f"  ⚠  {title}: {msg}")
-                else:
-                    parts.append("\nPersistent notifications: none.")
-        except Exception as e:
-            parts.append(f"\nPersistent notifications: error — {e}")
-
-    return "\n".join(parts)
+        r = client.get(f"{cfg.base_url}/api/states", headers=_headers(cfg))
+        if not r.is_success:
+            raise RuntimeError(f"HA states HTTP {r.status_code}: {r.text[:200]}")
+        out = []
+        for s in r.json():
+            if s.get("entity_id", "").startswith("persistent_notification.") and s.get("state") != "dismissed":
+                attrs = s.get("attributes", {})
+                out.append({"title": attrs.get("title", s["entity_id"]), "message": attrs.get("message", "")})
+        return out
 
 
 def get_stats(cfg: HAConfig) -> list[HAStatResult]:

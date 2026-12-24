@@ -34,11 +34,19 @@ def _raise_on_error(data: dict) -> None:
         raise RuntimeError(f"Prometheus query failed: {err}")
 
 
-def query(cfg: PrometheusConfig, promql: str, timeout: int = 15) -> list[InstantResult]:
-    """Instant query — current value of `promql` (e.g. 'up', 'node_load1')."""
+def query(
+    cfg: PrometheusConfig, promql: str, timeout: int = 15, at: float | None = None
+) -> list[InstantResult]:
+    """Instant query — current value of `promql` (e.g. 'up', 'node_load1').
+
+    at: evaluate at this Unix time instead of now.
+    """
     url = f"{cfg.base_url}/api/v1/query"
+    params = {"query": promql}
+    if at is not None:
+        params["time"] = str(at)
     with httpx.Client(verify=cfg.verify_ssl, timeout=timeout) as client:
-        r = client.get(url, params={"query": promql})
+        r = client.get(url, params=params)
         if not r.is_success:
             raise RuntimeError(f"Prometheus query HTTP {r.status_code}: {r.text[:200]}")
         data = r.json()
@@ -64,13 +72,25 @@ def query_range(
 ) -> list[RangeResult]:
     """Range query over the last `window_minutes`, sampled every `step_seconds`."""
     now = time.time()
-    start = now - (window_minutes * 60)
+    return query_range_between(
+        cfg, promql, now - (window_minutes * 60), now, step_seconds, timeout
+    )
 
+
+def query_range_between(
+    cfg: PrometheusConfig,
+    promql: str,
+    start: float,
+    end: float,
+    step_seconds: int = 60,
+    timeout: int = 30,
+) -> list[RangeResult]:
+    """Range query over an absolute [start, end] window (Unix seconds)."""
     url = f"{cfg.base_url}/api/v1/query_range"
     params = {
         "query": promql,
         "start": str(start),
-        "end": str(now),
+        "end": str(end),
         "step": str(step_seconds),
     }
     with httpx.Client(verify=cfg.verify_ssl, timeout=timeout) as client:

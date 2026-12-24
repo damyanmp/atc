@@ -24,7 +24,39 @@ track breaking config/CLI changes.
   a UniFi Network app.
 - `atc update nodes` ends with a hint to reboot nodes one at a time.
 
+### Changed
+- `atc blackbox` rewritten to look at a past incident, not just "now".
+  `--at` picks the incident time (`14:00`, `"yesterday 14:00"`,
+  `"2026-12-22 03:10"`, `26h`), `--hours` how far back, `--after` how far past
+  (default 30m with `--at`), `--tz` the zone for reading and printing times.
+  History comes from sources that keep it: Prometheus (alerts that fired,
+  scrape targets down, host boots, container (re)starts and disappearances
+  from cAdvisor, OOM kills, CPU/mem/disk peaks, gaps in Prometheus itself,
+  Uptime Kuma `monitor_status` if scraped), Loki (journals, syslog/varlogs,
+  error-level container logs, Pi-hole, and hosts/jobs that went quiet compared
+  with the stretch before the window), Proxmox (failed tasks, node boots),
+  Home Assistant (restarts, bursts of entities going unavailable, ignoring
+  entities that flap all the time) and UniFi (device boots). Output is one
+  time-ordered timeline with a verdict on top. Repeated lines are collapsed
+  with a count, and messages running at their usual rate go to a Background
+  section. Current state (container status, node and device tables) is
+  labelled "now". Markdown by default; `-o json` for agents; `--out -` prints
+  to stdout. `--hours` now takes fractions.
+- SSH journal collection is only a fallback for hosts whose journal isn't in
+  Loki, and uses `ssh.guest_users` for the login user.
+
 ### Fixed
+- `atc blackbox` no longer reports "event fetch failed" as outages on every
+  Docker environment. The Docker `/events` call had no `until`, so Docker kept
+  streaming until the read timed out. `fetch_container_events` now always
+  sends `until`. Blackbox no longer uses Docker events at all: Docker keeps 256
+  events and health checks fill that in about two minutes.
+- `atc blackbox` read the docker-1 journal as root, which docker-1 refuses, and
+  printed the refusal banner as if it were the journal. A refused login is now
+  reported as an error.
+- `atc blackbox` no longer pulls info-level lines into the dump. Grafana's
+  `err=` info lines and Loki logging blackbox's own queries made up most of the
+  old file.
 - `atc unifi *` no longer dumps a Python traceback when the controller fails.
   A 502/503/504/401/403/404, a timeout or an unreachable console now prints a
   one-line error plus a next-step hint on stderr and exits 1. For example,

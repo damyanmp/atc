@@ -176,12 +176,15 @@ def upload_to_container(
             )
 
 
-def log_query_params(since_seconds: int, tail: int, now: float | None = None) -> dict:
+def log_query_params(
+    since_seconds: int, tail: int, now: float | None = None, until_ts: float | None = None
+) -> dict:
     """Docker /logs query params for "last `tail` lines from the past `since_seconds`".
 
     Docker's `since` is an absolute Unix timestamp, not a relative window —
     passing the raw seconds count (e.g. 7200) meant "since 1970" and returned
     the container's entire history. since_seconds <= 0 means no time filter.
+    until_ts (absolute) caps the window end, for looking at a past incident.
     """
     params = {
         "stdout": "true",
@@ -192,6 +195,8 @@ def log_query_params(since_seconds: int, tail: int, now: float | None = None) ->
     if since_seconds > 0:
         ts = time.time() if now is None else now
         params["since"] = max(0, int(ts) - int(since_seconds))
+    if until_ts is not None:
+        params["until"] = int(until_ts)
     return params
 
 
@@ -201,9 +206,17 @@ def fetch_container_logs(
     container_id: str,
     since_seconds: int = 7200,
     tail: int = 200,
+    until_ts: float | None = None,
 ) -> str:
-    """Fetch the last `tail` lines of container logs from the past `since_seconds`."""
-    params = log_query_params(since_seconds, tail)
+    """Fetch the last `tail` lines of container logs from the past `since_seconds`.
+
+    With until_ts, the window is [until_ts - since_seconds, until_ts] instead of
+    ending now.
+    """
+    if until_ts is not None:
+        params = log_query_params(since_seconds, tail, now=until_ts, until_ts=until_ts)
+    else:
+        params = log_query_params(since_seconds, tail)
     with _client(cfg) as client:
         r = client.get(
             f"{cfg.base_url}/api/endpoints/{env_id}/docker/containers/{container_id}/logs",
@@ -636,18 +649,39 @@ def infer_compose_stacks(
     ]
 
 
+def container_events_params(
+    since_seconds: int = 7200,
+    until_ts: float | None = None,
+    now: float | None = None,
+) -> dict:
+    """Docker /events query params for a closed window.
+
+    `until` is required: without it Docker keeps the response open and streams
+    new events forever, so the request can only end in a read timeout. That
+    bug made every blackbox run report "event fetch failed" on every env.
+    """
+    end = int(time.time() if now is None else now) if until_ts is None else int(until_ts)
+    return {
+        "since": max(0, end - int(since_seconds)),
+        "until": end,
+        "filters": '{"type":["container"],"event":["start","stop","die","kill","oom"]}',
+    }
+
+
 def fetch_container_events(
     cfg,
     env_id: int,
     since_seconds: int = 7200,
+    until_ts: float | None = None,
 ) -> list[dict]:
-    """Return Docker container events (start/stop/die/kill/oom) for the window."""
-    since_ts = int(time.time()) - since_seconds
-    params = {
-        "since": since_ts,
-        "filters": '{"type":["container"],"event":["start","stop","die","kill","oom"]}',
-    }
-    with _client(cfg) as client:
+    """Return Docker container events (start/stop/die/kill/oom) for the window
+    [until_ts - since_seconds, until_ts] (until_ts defaults to now).
+
+    Docker only keeps a short in-memory event history (and loses it when the
+    daemon restarts), so old windows can come back empty.
+    """
+    params = container_events_params(since_seconds, until_ts)
+    with _client(cfg, timeout=30) as client:
         r = client.get(
             f"{cfg.base_url}/api/endpoints/{env_id}/docker/events",
             headers=_headers(cfg),
@@ -675,11 +709,13 @@ def fetch_container_events(
 def outages_from_events(
     env_name: str,
     events: list[dict],
+    end_ts: float | None = None,
 ) -> list[ContainerOutage]:
     """Reconstruct container outage events from a Docker event stream.
 
     Pairs each die/stop/kill/oom with the next start for the same container.
-    Containers that never recovered within the window are marked "ongoing".
+    Containers that never recovered within the window are marked "ongoing";
+    their duration runs to end_ts (window end, default now).
     """
     # Group events by container name, sorted chronologically
     by_container: dict[str, list[dict]] = {}
@@ -721,8 +757,8 @@ def outages_from_events(
         # Still down at end of event window → ongoing
         if down_event is not None:
             started = down_event["_iso"]
-            now = datetime.now(UTC)
-            dur = int((now.timestamp() - down_event.get("time", now.timestamp())) / 60)
+            end = datetime.now(UTC).timestamp() if end_ts is None else end_ts
+            dur = int((end - down_event.get("time", end)) / 60)
             exit_code = down_event.get("Actor", {}).get("Attributes", {}).get("exitCode", "")
             outages.append(ContainerOutage(
                 env_name=env_name,

@@ -197,8 +197,9 @@ atc  Air Traffic Control — homelab management CLI
 │   ├── snapshot  Compute per-VM backup freshness and write it to InfluxDB for
 │   │   Grafana.
 │   └── trigger  <job_id>  Trigger an immediate run of a scheduled backup job.
-├── blackbox  --hours <integer> --all-containers --out <path>  Collect a
-│   full-stack diagnostic snapshot and write it to a file.
+├── blackbox  --at <text> --hours <float> --after <float> --tz <text>
+│   -o/--output <text> --all-containers --out <path>  Everything the homelab
+│   recorded around an incident, as one timeline.
 ├── certs  Show TLS certificate expiry for all configured endpoints.
 │   └── check  Show TLS certificate expiry for all configured endpoints. (same
 │       as bare 'atc certs')
