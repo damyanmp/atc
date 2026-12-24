@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 import httpx
@@ -34,6 +34,7 @@ class PortainerContainer:
     env_id: int
     env_name: str
     labels: dict = None  # type: ignore[assignment]
+    image_id: str = ""   # sha256 of the image the container actually runs
 
     def __post_init__(self):
         if self.labels is None:
@@ -144,6 +145,7 @@ def fetch_containers(
             env_id=env_id,
             env_name=env_name,
             labels=c.get("Labels") or {},
+            image_id=c.get("ImageID", ""),
         ))
 
     return containers
@@ -267,6 +269,7 @@ class PortainerImage:
     created: int      # unix timestamp
     env_id: int
     env_name: str
+    repo_digests: list[str] = field(default_factory=list)  # "repo@sha256:…" as pulled; empty = built locally
 
     @property
     def dangling(self) -> bool:
@@ -304,6 +307,7 @@ def fetch_images(
             created=img.get("Created", 0),
             env_id=env_id,
             env_name=env_name,
+            repo_digests=[d for d in (img.get("RepoDigests") or []) if "@" in d],
         ))
     return images
 

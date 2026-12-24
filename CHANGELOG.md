@@ -8,6 +8,22 @@ track breaking config/CLI changes.
 ## [Unreleased]
 
 ### Added
+- `atc config validate [--config PATH] [--strict] [-o json] [--no-keyring]` —
+  reads config.yaml without starting anything. Says which file was used and
+  which rule picked it (`--config`, `$ATC_CONFIG`, XDG, legacy repo-root),
+  what atc made of each section, and finds: keys atc ignores (with a
+  "did you mean" from the keys the loader actually reads), missing required
+  keys, bad values, `keychain:` references not in the keyring (otherwise a
+  `Secret needed:` prompt mid-command), plaintext secrets, a world-readable
+  file, and broken sidecars. Unknown keys are found by running the real
+  loader on tracked data, so there's no second schema to drift. Never prints
+  secret values. Exit 1 on errors; `--strict` on warnings too.
+- `atc acars`: every finding names the command to run next; a failed source
+  is reported as `INCOMPLETE`, not an all-clear; `--strict` exits 1 on WARN or
+  a failed source; new INFO source `Images` — running containers whose tag
+  now names a different image in the registry, or whose tag was moved off
+  the image they run (cached 6h, `--no-images` to skip). See README
+  "Upgrading notes" for the JSON additions.
 - `atc reboot nodes [ORDER...]` — interactive rolling Proxmox node reboots,
   one node at a time. Opens a plan editor first: reorder by position
   (`3 1 2`) or name, `up N`/`down N`/`mv N P`/`rm N`/`add NAME`, `w 5m` to

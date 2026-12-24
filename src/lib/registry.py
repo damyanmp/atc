@@ -286,6 +286,89 @@ def fetch_tags_registry_dockerhub(
     return all_tags
 
 
+# ── Manifest digests (is the running image still what the tag names?) ───────
+
+_MANIFEST_ACCEPT = ", ".join((
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+    "application/vnd.oci.image.manifest.v1+json",
+))
+
+
+class RegistryNotChecked(RuntimeError):
+    """The registry answered, but not with a digest we can trust (auth
+    wanted, rate limited, unknown tag). `reason` is a short label."""
+
+    def __init__(self, reason: str, detail: str = "") -> None:
+        super().__init__(f"{reason}: {detail}" if detail else reason)
+        self.reason = reason
+
+
+def repo_path(ref: ImageRef) -> str:
+    """Path after the registry host: `library/nginx`, `linuxserver/sonarr`."""
+    if ref.registry and ref.namespace == "library":
+        # parse_image_ref files a single-segment repo on a non-Hub registry
+        # (localhost:5000/app) under "library"; only Docker Hub has that.
+        return ref.image
+    return ref.hub_repo
+
+
+def normalize_repo(image: str) -> str:
+    """Canonical `registry/repo` for comparing an image reference with a
+    RepoDigests entry: drops tag/digest, maps Docker Hub spellings to ''."""
+    name = image.split("@", 1)[0]
+    ref = parse_image_ref(name)
+    reg = ref.registry
+    if reg in ("docker.io", "index.docker.io", "registry-1.docker.io"):
+        reg = ""
+    return f"{reg}/{repo_path(ref) if reg else ref.hub_repo}"
+
+
+def fetch_manifest_digest(
+    ref: ImageRef,
+    creds: DockerHubCreds | None = None,
+    timeout: float = 8,
+) -> str:
+    """The digest the registry currently serves for `ref`'s tag.
+
+    One anonymous HEAD (plus a token fetch when the registry asks for one).
+    For a multi-arch tag this is the index digest, which is what `docker
+    pull <tag>` records in RepoDigests, so the two compare directly. Docker
+    Hub doesn't count HEAD requests against the pull limit.
+
+    Raises RegistryNotChecked when the answer can't be used, httpx errors on
+    network failure.
+    """
+    if ref.registry in ("", "docker.io", "index.docker.io"):
+        base = "https://registry-1.docker.io"
+    else:
+        base = f"https://{ref.registry}"
+        creds = None   # Docker Hub credentials never go to another registry
+    url = f"{base}/v2/{repo_path(ref)}/manifests/{ref.tag}"
+    headers = {"Accept": _MANIFEST_ACCEPT}
+    with httpx.Client(timeout=timeout, follow_redirects=True) as client:
+        r = client.head(url, headers=headers)
+        if r.status_code == 401:
+            token = _fetch_registry_token(r.headers.get("www-authenticate", ""), client, creds=creds)
+            if not token:
+                raise RegistryNotChecked("private repo or registry wants credentials")
+            r = client.head(url, headers={**headers, "Authorization": f"Bearer {token}"})
+        if r.status_code in (401, 403):
+            # Docker Hub answers 401 for a repo that doesn't exist, too
+            raise RegistryNotChecked("private repo or registry wants credentials")
+        if r.status_code == 429:
+            raise RegistryNotChecked("rate limited")
+        if r.status_code == 404:
+            raise RegistryNotChecked("tag not found in registry")
+        if not r.is_success:
+            raise RegistryNotChecked("registry error", f"HTTP {r.status_code}")
+        digest = r.headers.get("docker-content-digest", "")
+        if not digest.startswith("sha256:"):
+            raise RegistryNotChecked("registry sent no digest")
+        return digest
+
+
 # ── Version analysis ──────────────────────────────────────────────────────────
 
 @dataclass

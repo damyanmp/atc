@@ -933,6 +933,82 @@ def cmd_init(
                   "[dim] for the alert digest.[/]")
 
 
+# ── config ────────────────────────────────────────────────────────────────────
+
+config_app = typer.Typer(
+    help="Check config.yaml without starting anything.",
+    no_args_is_help=True,
+    rich_markup_mode="rich",
+)
+app.add_typer(config_app, name="config")
+
+
+@config_app.command("validate")
+def config_validate(
+    config_path_opt: Path | None = typer.Option(
+        None, "--config",
+        help="Path to config.yaml (default: $ATC_CONFIG, else ~/.config/atc/config.yaml, else alongside this install)",
+    ),
+    strict: bool = typer.Option(False, "--strict", help="Exit 1 on warnings too, not just errors."),
+    output: str = typer.Option("table", "-o", "--output", help="table | json"),
+    no_keyring: bool = typer.Option(
+        False, "--no-keyring", help="Don't check keychain: references against the keyring.",
+    ),
+) -> None:
+    """Which config.yaml atc uses, what it made of each section, and what it ignores.
+
+    Finds keys atc doesn't recognise (dropped silently at runtime), missing
+    required keys, bad values, keychain: references missing from the keyring
+    (which otherwise surface as a `Secret needed:` prompt mid-command),
+    plaintext secrets, and a world-readable file. Never prints secret values.
+
+    Exit 1 on errors; with --strict, on warnings too.
+    """
+    from config import resolve_config_path, secrets_list
+    from lib.config_validate import validate
+
+    if output not in ("table", "json"):
+        console.print(f"[red]Unknown --output '{output}' (expected table | json)[/]")
+        raise typer.Exit(2)
+
+    path, rule = resolve_config_path(config_path_opt)
+    names: set[str] | None = None
+    if not no_keyring:
+        try:
+            names = set(secrets_list())
+        except Exception as e:  # keyring backend unavailable — say so, don't guess
+            console.print(f"[yellow]⚠  keyring not readable ({e}); secret references not checked[/]",
+                          highlight=False)
+    rep = validate(path, rule, names)
+
+    if output == "json":
+        console.print_json(_json.dumps(rep.to_dict()))
+        raise typer.Exit(rep.exit_code(strict))
+
+    console.print(f"\n[bold]Config[/]  {rich_escape(rep.config_path)}  [dim](picked by {rule})[/]")
+    if rep.sections:
+        console.print("\n[bold]Sections[/]")
+        marks = {"ok": "[green]✓[/]", "not set": "[dim]·[/]", "error": "[red]✗[/]",
+                 "unknown": "[yellow]?[/]", "not checked": "[yellow]–[/]"}
+        for s in rep.sections:
+            detail = s.detail if s.status == "ok" else f"{s.status}" + (f" ({s.detail})" if s.detail else "")
+            console.print(f"   {marks.get(s.status, ' ')} {s.name:<22} [dim]{rich_escape(detail)}[/]")
+
+    if rep.findings:
+        console.print("\n[bold]Findings[/]")
+        icons = {"error": "[red]✗[/]", "warning": "[yellow]⚠[/]", "info": "[dim]i[/]"}
+        for f in rep.findings:
+            loc = f"line {f.line}: " if f.line else ""
+            console.print(f"   {icons[f.level]} {loc}{rich_escape(f.message)}")
+            if f.hint:
+                console.print(f"      [dim]→ {rich_escape(f.hint)}[/]")
+    else:
+        console.print("\n[green]✓[/]  No findings.")
+
+    console.print(f"\n[dim]{rep.errors} error(s) · {rep.warnings} warning(s)[/]\n")
+    raise typer.Exit(rep.exit_code(strict))
+
+
 # ── get ───────────────────────────────────────────────────────────────────────
 
 get_app = typer.Typer(help="Query cluster state — nodes, VMs, LXCs, and all hosts", no_args_is_help=False, rich_markup_mode="rich")
@@ -5120,31 +5196,154 @@ def _acars_fetch_media(cfg) -> list[dict]:
     return result
 
 
+def _acars_fetch_images(cfg) -> dict:
+    """Running containers whose image tag has moved, across every Portainer
+    environment (see lib.image_drift). Returns {"alerts": [{text, severity}],
+    "not_checked": [{target, reason}]}. All INFO: never sets the exit code.
+    Raises only if every environment failed to answer."""
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from lib import image_drift
+    from lib.portainer import fetch_containers, fetch_environments, fetch_images
+    from lib.registry import DockerHubCreds, fetch_manifest_digest, parse_image_ref
+
+    pcfg = cfg.portainer
+    envs = [e for e in fetch_environments(pcfg) if e.status == 1]
+
+    def per_env(e):
+        try:
+            ctrs = [c for c in fetch_containers(pcfg, e.id, e.name, all_containers=False) if c.state == "running"]
+            digests = {i.id: i.repo_digests for i in fetch_images(pcfg, e.id, e.name)}
+            return e.name, [image_drift.RunningImage(c.name, e.name, c.image, c.image_id,
+                                                     digests.get(c.image_id, [])) for c in ctrs], None
+        except Exception as ex:
+            return e.name, [], ex
+
+    running: list = []
+    env_errors: list[str] = []
+    with ThreadPoolExecutor(max_workers=max(1, min(6, len(envs)))) as pool:
+        for name, items, err in pool.map(per_env, envs):
+            if err is not None:
+                env_errors.append(f"{name}: {err}")
+            running.extend(items)
+    if envs and len(env_errors) == len(envs):
+        raise RuntimeError("; ".join(env_errors))
+
+    creds = DockerHubCreds(cfg.docker_hub.username, cfg.docker_hub.token) if cfg.docker_hub else None
+    cpath = image_drift.cache_path(cfg.config_path)
+    cache = image_drift.load_cache(cpath)
+    findings = image_drift.check(
+        running, cache, time.time(),
+        fetch=lambda ref: fetch_manifest_digest(parse_image_ref(ref), creds=creds),
+    )
+    image_drift.save_cache(cpath, cache)
+
+    alerts: list[dict] = [{"text": f"{e} — containers not checked", "severity": "WARN"} for e in env_errors]
+    not_checked: list[dict] = []
+    for f in findings:
+        if f.kind == "not_checked":
+            not_checked.append({"target": f"{f.container} ({f.env}) {f.image}", "reason": f.detail})
+        else:
+            alerts.append({"text": f"{f.container} ({f.env}) — {f.detail}", "severity": "INFO"})
+    return {"alerts": alerts, "not_checked": not_checked}
+
+
+def _acars_next(source: str, message: str) -> str:
+    """The command to run next for one acars finding — so a finding says
+    what to do, not just what's wrong. '' when there's nothing better than
+    reading the message."""
+    import re
+
+    head = message.split(" — ", 1)[0].strip()
+    host = head.split(" (", 1)[0].strip()
+    if source == "Uptime Kuma":
+        return "atc uptimekuma --failed"
+    if source == "TLS Certs":
+        return "atc certs"
+    if source == "Proxmox":
+        return "atc get nodes"
+    if source == "Prometheus":
+        return "atc blackbox --hours 2"
+    if source == "Pi-hole":
+        return "atc pihole status"
+    if source == "Pi-hole Msgs":
+        m = re.match(r"([^:]+): \[", message)
+        return f"atc logs -H {m.group(1)} --since 2h" if m else "atc pihole status"
+    if source == "UniFi":
+        if re.search(r"rx_errors|link-down", message):
+            return "atc unifi ports"
+        return f"atc logs -g {host.split()[0]} --since 2h" if host else ""
+    if source == "Beszel":
+        if host.startswith("beszel-api-key"):
+            return ""   # the message already says how to regenerate it
+        if re.search(r"— (CPU|Mem|Disk) ", message):
+            return f"atc get {host}"
+        return f"atc logs -H {host} --since 1h"
+    if source == "Loki":
+        m = re.match(r"([^:\s]+): ", message)
+        return f"atc logs -H {m.group(1)} --since 15m" if m else "atc logs --since 15m"
+    if source == "Media":
+        if message.startswith(("Radarr queue", "Sonarr queue")):
+            return "atc media queue --stuck"
+        if message.startswith("Seerr"):
+            return "atc media seerr list"
+        return "atc media status"
+    if source == "Images":
+        if "no longer points at" in message:
+            return "redeploy its stack (a restart keeps the old image)"
+        return "pull + redeploy its stack, or pin the tag (atc versions list)"
+    return ""
+
+
+_ACARS_SEV_ORDER = {"CRIT": 0, "WARN": 1, "INFO": 2}
+
+
+def _acars_exit_code(alerts: list[tuple[str, str, str]], source_errors: list[str], strict: bool = False) -> int:
+    """1 on any CRIT. With --strict, also on WARN or a source that didn't
+    answer (an incomplete check is not an all-clear). INFO never counts."""
+    if any(sev == "CRIT" for sev, _, _ in alerts):
+        return 1
+    if strict and (source_errors or any(sev == "WARN" for sev, _, _ in alerts)):
+        return 1
+    return 0
+
+
 def _acars_to_json(
     alerts: list[tuple[str, str, str]],
     source_errors: list[str],
     sources_checked: list[str],
+    not_checked: list[dict] | None = None,
 ) -> dict:
     """Machine-readable acars result for `atc acars -o json`.
 
-    Shape (stable — monitoring wrappers depend on it):
-      {"summary": {"total", "crit", "warn", "sources_checked": [...]},
-       "alerts": [{"severity", "source", "message"}, ...],   # CRIT first, then by source
-       "source_errors": ["<source>: <error>", ...]}
+    Shape (stable — monitoring wrappers depend on it; fields only ever added):
+      {"summary": {"total", "crit", "warn", "info", "incomplete",
+                   "sources_checked": [...]},
+       "alerts": [{"severity", "source", "message", "next"}, ...],  # CRIT, WARN, INFO, then by source
+       "source_errors": ["<source>: <error>", ...],
+       "not_checked": [{"source", "target", "reason"}, ...]}
+
+    `incomplete` is true when any source failed to answer: the result is
+    missing a section, which is different from that section being fine.
+    `next` is the command to run for that finding ('' if none).
     """
-    ordered = sorted(alerts, key=lambda x: (0 if x[0] == "CRIT" else 1, x[1]))
+    ordered = sorted(alerts, key=lambda x: (_ACARS_SEV_ORDER.get(x[0], 1), x[1]))
     return {
         "summary": {
             "total": len(alerts),
             "crit": sum(1 for sev, _, _ in alerts if sev == "CRIT"),
-            "warn": sum(1 for sev, _, _ in alerts if sev != "CRIT"),
+            "warn": sum(1 for sev, _, _ in alerts if sev not in ("CRIT", "INFO")),
+            "info": sum(1 for sev, _, _ in alerts if sev == "INFO"),
+            "incomplete": bool(source_errors),
             "sources_checked": list(sources_checked),
         },
         "alerts": [
-            {"severity": sev, "source": src, "message": msg}
+            {"severity": sev, "source": src, "message": msg, "next": _acars_next(src, msg)}
             for sev, src, msg in ordered
         ],
         "source_errors": list(source_errors),
+        "not_checked": list(not_checked or []),
     }
 
 
@@ -5160,6 +5359,14 @@ def cmd_acars(
     beszel_disk_crit: float = typer.Option(95.0, "--beszel-disk-crit", help="Critical when Beszel host Disk % ≥ this"),
     beszel_token_warn_days: int = typer.Option(14, "--beszel-token-warn-days", help="Warn when beszel-api-key expires within N days"),
     output: str = typer.Option("table", "-o", "--output", help="table | json"),
+    strict: bool = typer.Option(
+        False, "--strict",
+        help="Exit 1 on WARN or a source that didn't answer, not just CRIT (for cron/CI).",
+    ),
+    images: bool = typer.Option(
+        True, "--images/--no-images",
+        help="Check running containers' image tags against their registry (cached 6h, INFO only).",
+    ),
 ) -> None:
     """Active alerts across all configured infrastructure.
 
@@ -5174,8 +5381,16 @@ def cmd_acars(
             see `atc blackbox` for a deep historical dump)
             · Media: stuck Radarr/Sonarr queue items, *arr health errors,
             indexers mostly failing, failed Seerr requests (all WARN).
+            · Images: running containers whose tag now names a different
+            image in the registry, or that were pulled but never recreated
+            (INFO — never sets the exit code; Portainer envs, cached 6h).
 
-    Exit code 1 when any CRIT alerts are present (both output formats).
+    Every finding carries the command to run next (`next` in JSON, a
+    "Next" list under the table). A source that doesn't answer makes the
+    result INCOMPLETE — reported as such, never as an all-clear.
+
+    Exit code 1 when any CRIT alerts are present (both output formats);
+    with --strict, also on any WARN or failed source. INFO never counts.
 
     `-o json` prints one machine-readable object (see `_acars_to_json`) for
     scripting / monitoring wrappers — no spinner, no table.
@@ -5220,6 +5435,8 @@ def cmd_acars(
             coros["loki"] = _sync(_acars_fetch_loki, cfg.loki)
         if cfg.radarr or cfg.sonarr or cfg.seerr:
             coros["media"] = _sync(_acars_fetch_media, cfg)
+        if images and cfg.portainer:
+            coros["images"] = _sync(_acars_fetch_images, cfg)
 
         results = await asyncio.gather(*coros.values(), return_exceptions=True)
         return dict(zip(coros.keys(), results))
@@ -5333,44 +5550,78 @@ def cmd_acars(
             for e in v:
                 alerts.append((e["severity"], "Media", e["text"]))
 
+    # ── Images (tag moved upstream / pulled but not recreated) ───────────────
+    not_checked: list[dict] = []
+    if "images" in result_map:
+        v = result_map["images"]
+        if isinstance(v, Exception):
+            source_errors.append(f"Images: {v}")
+        else:
+            for e in v["alerts"]:
+                alerts.append((e["severity"], "Images", e["text"]))
+            not_checked.extend({"source": "Images", **n} for n in v["not_checked"])
+
     # ── Render ────────────────────────────────────────────────────────────────
 
     n_sources = len(result_map)
     n_crits = sum(1 for sev, _, _ in alerts if sev == "CRIT")
+    exit_code = _acars_exit_code(alerts, source_errors, strict)
 
     if output == "json":
         console.print_json(_json.dumps(
-            _acars_to_json(alerts, source_errors, sorted(result_map.keys()))
+            _acars_to_json(alerts, source_errors, sorted(result_map.keys()), not_checked)
         ))
-        if n_crits:
-            raise typer.Exit(1)
+        if exit_code:
+            raise typer.Exit(exit_code)
         return
 
-    if not alerts and not source_errors:
+    problems = [a for a in alerts if a[0] != "INFO"]
+    info = [a for a in alerts if a[0] == "INFO"]
+    ordered = sorted(problems, key=lambda x: (_ACARS_SEV_ORDER.get(x[0], 1), x[1])) + sorted(info, key=lambda x: x[1])
+
+    if not problems and not source_errors:
         console.print(f"[green]✓[/]  ACARS — all clear  [dim]({n_sources} source(s) checked)[/]")
-        return
+    if source_errors:
+        n_failed = len(source_errors)
+        console.print(f"[yellow bold]INCOMPLETE[/] — {n_failed} of {n_sources} source(s) didn't answer; "
+                      "this is not an all-clear for them.")
 
-    if alerts:
+    if ordered:
         console.print()
         t = Table(box=box.SIMPLE, show_header=False, pad_edge=False)
         t.add_column("Sev", width=6)
         t.add_column("Source", min_width=14, style="dim")
         t.add_column("Message")
-        for sev, source, msg in sorted(alerts, key=lambda x: (0 if x[0] == "CRIT" else 1, x[1])):
-            sev_str = f"[red bold]{sev}[/]" if sev == "CRIT" else f"[yellow]{sev}[/]"
-            t.add_row(sev_str, source, rich_escape(msg))
+        for sev, source, msg in ordered:
+            sev_str = {"CRIT": f"[red bold]{sev}[/]", "INFO": f"[dim]{sev}[/]"}.get(sev, f"[yellow]{sev}[/]")
+            t.add_row(sev_str, source, rich_escape(msg) if sev != "INFO" else f"[dim]{rich_escape(msg)}[/]")
         console.print(t)
-        n_issues = len(alerts)
-        crits_str = f"  [red bold]{n_crits} critical[/]" if n_crits else ""
-        console.print(f"\n[dim]{n_issues} issue(s) · {n_sources} source(s) checked{crits_str}[/]\n")
+        if problems:
+            crits_str = f"  [red bold]{n_crits} critical[/]" if n_crits else ""
+            info_str = f" · {len(info)} info" if info else ""
+            console.print(f"\n[dim]{len(problems)} issue(s){info_str} · {n_sources} source(s) checked{crits_str}[/]")
+
+        # One line per distinct next step, CRIT-first, so 6 Kuma downs give 1 line.
+        nexts: list[str] = []
+        for _sev, source, msg in ordered:
+            n = _acars_next(source, msg)
+            if n and n not in nexts:
+                nexts.append(n)
+        if nexts:
+            console.print("\n[bold]Next[/]")
+            for n in nexts[:8]:
+                console.print(f"  [cyan]→[/] {rich_escape(n)}")
+            if len(nexts) > 8:
+                console.print(f"  [dim]… {len(nexts) - 8} more in -o json[/]")
+        console.print()
 
     if source_errors:
         for e in source_errors:
-            console.print(f"  [yellow]⚠[/]  Source error — [dim]{e}[/]")
+            console.print(f"  [yellow]⚠[/]  Source error — [dim]{rich_escape(e)}[/]")
         console.print()
 
-    if n_crits:
-        raise typer.Exit(1)
+    if exit_code:
+        raise typer.Exit(exit_code)
 
 
 # ── blackbox ──────────────────────────────────────────────────────────────────

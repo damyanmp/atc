@@ -167,7 +167,8 @@ Manual install, step by step:
 ```
 atc radar               # interactive TUI
 atc get hosts            # node/VM/LXC status
-atc acars                # alert digest (Prometheus/HA/etc)
+atc acars                # alert digest (Prometheus/HA/etc); --strict for cron
+atc config validate      # which config.yaml, unknown keys, missing secrets
 atc secrets              # manage keychain secrets
 atc run [script]         # browse and run repo scripts
 ```
@@ -182,8 +183,8 @@ atc  Air Traffic Control — homelab management CLI
 ├── acars  --certs-warn <integer> --certs-crit <integer> --beszel-cpu-warn
 │   <float> --beszel-cpu-crit <float> --beszel-mem-warn <float>
 │   --beszel-mem-crit <float> --beszel-disk-warn <float> --beszel-disk-crit
-│   <float> --beszel-token-warn-days <integer> -o/--output <text>  Active alerts
-│   across all configured infrastructure.
+│   <float> --beszel-token-warn-days <integer> -o/--output <text> --strict
+│   --images/--no-images  Active alerts across all configured infrastructure.
 ├── auth  Manage PIN-based access control for atc.
 │   ├── clear  Remove the PIN, disabling auth entirely.
 │   ├── set-pin  Set or change the PIN required to run atc.
@@ -203,6 +204,10 @@ atc  Air Traffic Control — homelab management CLI
 ├── certs  Show TLS certificate expiry for all configured endpoints.
 │   └── check  Show TLS certificate expiry for all configured endpoints. (same
 │       as bare 'atc certs')
+├── config  Check config.yaml without starting anything.
+│   └── validate  --config <path> --strict -o/--output <text> --no-keyring
+│       Which config.yaml atc uses, what it made of each section, and what it
+│       ignores.
 ├── docker  Manage Docker containers and Compose stacks across all Portainer
 │   environments
 │   ├── compose  Deploy, update, or remove Compose stacks via Portainer
@@ -466,6 +471,16 @@ Equivalent to running `git pull && uv sync` by hand in the repo directory —
 
 ### Upgrading notes
 
+- **Unreleased — `atc acars` says what to do next.** Every finding carries the
+  command to run (`next` in `-o json`, a "Next" list under the table). A
+  source that fails to answer prints `INCOMPLETE` instead of reading as an
+  all-clear. New `--strict` exits 1 on WARN or a failed source too. New INFO
+  source `Images` flags running containers whose tag now names a different
+  image in the registry (anonymous HEAD per image, cached 6h in
+  `registry_digests.json` next to `config.yaml`; `--no-images` to skip); INFO
+  never changes the exit code. JSON gains `summary.info`,
+  `summary.incomplete`, per-alert `next` and top-level `not_checked`;
+  existing fields are unchanged, and `summary.warn` no longer counts INFO.
 - **Unreleased — `atc acars` alerts on recent change.** UniFi port alerts now
   use the counter increase over the last 24h instead of the totals since the
   switch booted. History lives in `acars_state.json` next to `config.yaml`, so

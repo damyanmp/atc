@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -546,17 +547,27 @@ def default_config_path() -> Path:
     moving real IPs/hostnames to the XDG path keeps them off disk anywhere
     `git add -A`/misconfigured .gitignore could ever reach them.
     """
-    import os
+    return resolve_config_path()[0]
+
+
+def resolve_config_path(explicit: Path | None = None) -> tuple[Path, str]:
+    """(path, rule) — the config.yaml atc would use, and which rule picked it.
+
+    Same order as `default_config_path()`, plus an explicit `--config`
+    first. `rule` is a short human label for `atc config validate`.
+    """
+    if explicit is not None:
+        return Path(explicit).expanduser(), "--config"
 
     env_path = os.environ.get("ATC_CONFIG")
     if env_path:
-        return Path(env_path).expanduser()
+        return Path(env_path).expanduser(), "$ATC_CONFIG"
 
     xdg_path = Path(os.environ.get("XDG_CONFIG_HOME", "~/.config")).expanduser() / "atc" / "config.yaml"
     if xdg_path.exists():
-        return xdg_path
+        return xdg_path, "~/.config/atc (XDG)"
 
-    return Path(__file__).parent.parent / "config.yaml"
+    return Path(__file__).parent.parent / "config.yaml", "legacy repo-root fallback"
 
 
 def load_config(config_path: Path | None = None) -> Config:
@@ -573,6 +584,17 @@ def load_config(config_path: Path | None = None) -> Config:
     with open(config_path) as f:
         raw = yaml.safe_load(f)
 
+    return build_config(raw, config_path, _resolve_secret)
+
+
+def build_config(raw: dict, config_path: Path, resolve: Callable[[str, str], str]) -> Config:
+    """Turn parsed config.yaml data into a Config.
+
+    `resolve(raw_value, key_hint)` turns a secret field into its value —
+    `_resolve_secret` at runtime; `atc config validate` passes a recorder
+    that never touches the keyring, and a tracking dict as `raw` to find
+    keys this function never reads (see lib.config_validate).
+    """
     # Proxmox
     px_raw = raw.get("proxmox", {})
     proxmox = ProxmoxClusterConfig(
@@ -580,7 +602,7 @@ def load_config(config_path: Path | None = None) -> Config:
         port=int(px_raw.get("port", 8006)),
         user=px_raw["user"],
         token_name=px_raw["token_name"],
-        token_value=_resolve_secret(px_raw["token_value"], "proxmox/cluster/token_value"),
+        token_value=resolve(px_raw["token_value"], "proxmox/cluster/token_value"),
         verify_ssl=bool(px_raw.get("verify_ssl", False)),
     )
 
@@ -630,9 +652,9 @@ def load_config(config_path: Path | None = None) -> Config:
             host=bz["host"],
             port=int(bz.get("port", 443)),
             https=bool(bz.get("https", True)),
-            api_key=_resolve_secret(bz["api_key"], "beszel/api_key") if bz.get("api_key") else "",
-            email=_resolve_secret(bz["email"], "beszel/email") if bz.get("email") else "",
-            password=_resolve_secret(bz["password"], "beszel/password") if bz.get("password") else "",
+            api_key=resolve(bz["api_key"], "beszel/api_key") if bz.get("api_key") else "",
+            email=resolve(bz["email"], "beszel/email") if bz.get("email") else "",
+            password=resolve(bz["password"], "beszel/password") if bz.get("password") else "",
             verify_ssl=bool(bz.get("verify_ssl", False)),
         )
         if not beszel.has_login and not beszel.api_key:
@@ -650,7 +672,7 @@ def load_config(config_path: Path | None = None) -> Config:
             host=p["host"],
             port=int(p.get("port", 80)),
             https=bool(p.get("https", False)),
-            password=_resolve_secret(p["password"], f"pihole/{ph_name}/password"),
+            password=resolve(p["password"], f"pihole/{ph_name}/password"),
             verify_ssl=bool(p.get("verify_ssl", False)),
             primary=bool(p.get("primary", False)),
         ))
@@ -663,7 +685,7 @@ def load_config(config_path: Path | None = None) -> Config:
             host=ha_raw["host"],
             port=int(ha_raw.get("port", 8123)),
             https=bool(ha_raw.get("https", False)),
-            token=_resolve_secret(ha_raw["token"], "homeassistant/token"),
+            token=resolve(ha_raw["token"], "homeassistant/token"),
             verify_ssl=bool(ha_raw.get("verify_ssl", False)),
             stats=[
                 HAStatConfig(name=s["name"], entity=s["entity"], unit=s.get("unit", ""))
@@ -679,7 +701,7 @@ def load_config(config_path: Path | None = None) -> Config:
             host=px2["host"],
             port=int(px2.get("port", 32400)),
             https=bool(px2.get("https", False)),
-            token=_resolve_secret(px2["token"], "plex/token"),
+            token=resolve(px2["token"], "plex/token"),
             verify_ssl=bool(px2.get("verify_ssl", False)),
         )
 
@@ -693,7 +715,7 @@ def load_config(config_path: Path | None = None) -> Config:
             port=int(rr.get("port", 7878)),
             base_path=rr.get("base_path", ""),
             https=bool(rr.get("https", False)),
-            api_key=_resolve_secret(rr["api_key"], "radarr/api_key"),
+            api_key=resolve(rr["api_key"], "radarr/api_key"),
             verify_ssl=bool(rr.get("verify_ssl", False)),
         )
 
@@ -707,7 +729,7 @@ def load_config(config_path: Path | None = None) -> Config:
             port=int(sr.get("port", 8989)),
             base_path=sr.get("base_path", ""),
             https=bool(sr.get("https", False)),
-            api_key=_resolve_secret(sr["api_key"], "sonarr/api_key"),
+            api_key=resolve(sr["api_key"], "sonarr/api_key"),
             verify_ssl=bool(sr.get("verify_ssl", False)),
         )
 
@@ -719,7 +741,7 @@ def load_config(config_path: Path | None = None) -> Config:
             host=tt["host"],
             port=int(tt.get("port", 8181)),
             https=bool(tt.get("https", False)),
-            api_key=_resolve_secret(tt["api_key"], "tautulli/api_key"),
+            api_key=resolve(tt["api_key"], "tautulli/api_key"),
             verify_ssl=bool(tt.get("verify_ssl", False)),
         )
 
@@ -731,7 +753,7 @@ def load_config(config_path: Path | None = None) -> Config:
             host=sr2["host"],
             port=int(sr2.get("port", 443)),
             https=bool(sr2.get("https", True)),
-            api_key=_resolve_secret(sr2["api_key"], "seerr/api_key"),
+            api_key=resolve(sr2["api_key"], "seerr/api_key"),
             verify_ssl=bool(sr2.get("verify_ssl", False)),
         )
 
@@ -773,7 +795,7 @@ def load_config(config_path: Path | None = None) -> Config:
             host=pt["host"],
             port=int(pt.get("port", 9000)),
             https=bool(pt.get("https", False)),
-            api_key=_resolve_secret(pt["api_key"], "portainer/api_key"),
+            api_key=resolve(pt["api_key"], "portainer/api_key"),
             verify_ssl=bool(pt.get("verify_ssl", False)),
         )
 
@@ -785,9 +807,9 @@ def load_config(config_path: Path | None = None) -> Config:
             host=npm["host"],
             port=int(npm.get("port", 81)),
             https=bool(npm.get("https", False)),
-            token=_resolve_secret(npm["token"], "nginx_proxy_manager/token") if npm.get("token") else "",
-            email=_resolve_secret(npm["email"], "nginx_proxy_manager/email") if npm.get("email") else "",
-            password=_resolve_secret(npm["password"], "nginx_proxy_manager/password") if npm.get("password") else "",
+            token=resolve(npm["token"], "nginx_proxy_manager/token") if npm.get("token") else "",
+            email=resolve(npm["email"], "nginx_proxy_manager/email") if npm.get("email") else "",
+            password=resolve(npm["password"], "nginx_proxy_manager/password") if npm.get("password") else "",
             verify_ssl=bool(npm.get("verify_ssl", False)),
         )
         if not nginx_proxy_manager.token and not (nginx_proxy_manager.email and nginx_proxy_manager.password):
@@ -806,7 +828,7 @@ def load_config(config_path: Path | None = None) -> Config:
             slug=uk.get("slug", "default"),
             https=bool(uk.get("https", False)),
             verify_ssl=bool(uk.get("verify_ssl", False)),
-            api_key=_resolve_secret(uk.get("api_key", ""), "uptimekuma/api_key") if uk.get("api_key") else "",
+            api_key=resolve(uk.get("api_key", ""), "uptimekuma/api_key") if uk.get("api_key") else "",
         )
 
     # Prometheus
@@ -838,7 +860,7 @@ def load_config(config_path: Path | None = None) -> Config:
         influxdb = InfluxDBConfig(
             host=idb["host"],
             org=idb["org"],
-            token=_resolve_secret(idb["token"], "influxdb/token"),
+            token=resolve(idb["token"], "influxdb/token"),
             port=int(idb.get("port", 8086)),
             https=bool(idb.get("https", True)),
             verify_ssl=bool(idb.get("verify_ssl", True)),
@@ -855,9 +877,9 @@ def load_config(config_path: Path | None = None) -> Config:
             udm=bool(uf.get("udm", True)),
             site=uf.get("site", "default"),
             verify_ssl=bool(uf.get("verify_ssl", False)),
-            api_key=_resolve_secret(uf["api_key"], "unifi/api_key") if uf.get("api_key") else "",
+            api_key=resolve(uf["api_key"], "unifi/api_key") if uf.get("api_key") else "",
             username=uf.get("username", ""),
-            password=_resolve_secret(uf["password"], "unifi/password") if uf.get("password") else "",
+            password=resolve(uf["password"], "unifi/password") if uf.get("password") else "",
         )
 
     # Blackbox
@@ -879,7 +901,7 @@ def load_config(config_path: Path | None = None) -> Config:
         dh = raw["docker_hub"]
         docker_hub = DockerHubConfig(
             username=dh["username"],
-            token=_resolve_secret(dh["token"], "docker_hub/token"),
+            token=resolve(dh["token"], "docker_hub/token"),
         )
 
     # Quick (optional — 'atc quick' ad hoc file/page hosting)
