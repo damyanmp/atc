@@ -90,6 +90,11 @@ class TestMakeWindow:
         w = make_window(None, 2, None, EST, now=NOW)
         assert w.end == NOW and w.start == NOW - 7200 and w.anchor is None and w.is_live
 
+    def test_default_hours_24_without_at_2_with(self):
+        assert make_window(None, None, None, EST, now=NOW).seconds == 24 * 3600
+        w = make_window("00:30", None, None, EST, now=NOW)
+        assert w.start == w.anchor - 7200
+
     def test_at_adds_30_minutes_after(self):
         w = make_window("2026-12-22 03:10", 1.5, None, EST, now=NOW)
         at = datetime(2026, 12, 22, 3, 10, tzinfo=EST).timestamp()
@@ -248,6 +253,59 @@ class TestGroupRestarts:
 
 
 # ── rendering ────────────────────────────────────────────────────────────────
+
+class TestLongWindows:
+    def test_slices_cover_window_exactly(self):
+        assert bb.slices(0, 18000, 7200) == [(0, 7200), (7200, 14400), (14400, 18000)]
+        assert bb.slices(0, 100, 7200) == [(0, 100)]
+
+    def test_loki_rows_fetches_every_slice(self, monkeypatch):
+        from lib import loki
+
+        calls = []
+
+        def fake_fetch(cfg, q, since_s, until_s=0, limit=200, now=None):
+            calls.append((now - since_s, now))
+            n = limit if now - since_s == w.start else 1  # first slice hits its cap
+            return [{"ts": datetime.fromtimestamp(now - i, UTC).isoformat(), "labels": {}, "line": "x"}
+                    for i in range(n)]
+
+        monkeypatch.setattr(loki, "fetch_lines", fake_fetch)
+        w = _w(24 * 3600)
+        rows, trunc = bb._loki_rows(type("C", (), {"loki": object()})(), "{q}", w, limit=5)
+        assert len(calls) == 12 and trunc
+        assert min(a for a, _ in calls) == w.start and max(b for _, b in calls) == w.end
+        assert [r["ts"] for r in rows] == sorted(r["ts"] for r in rows)
+        assert len(rows) == 5 + 11
+
+    def test_hot_spots_rank_and_zoom(self):
+        w = make_window(None, 24, None, EST, now=NOW)
+        evs = [Event(ts=w.start + 3600 * h, source="syslog", where="x", what="noise", sev="warn")
+               for h in range(24)]
+        burst = w.start + 10 * 3600
+        evs += [Event(ts=burst + 60 * i, source="loki", where="nas/pihole", what="stopped sending logs",
+                      sev="crit") for i in range(4)]
+        evs += [Event(ts=burst + 200, source="docker-log", where="nas/app", what="db locked", sev="warn")]
+        spots = bb.hot_spots(evs, w)
+        assert spots and spots[0].crit == 4 and spots[0].start <= burst < spots[0].end
+        assert spots[0].first.what == "stopped sending logs"
+        cmd = bb.zoom_command(spots[0], w)
+        assert cmd.startswith('atc blackbox --at "2026-12-23 ') and "--hours" in cmd
+
+    def test_hot_spots_empty_when_quiet(self):
+        w = make_window(None, 24, None, EST, now=NOW)
+        assert bb.hot_spots([Event(ts=w.start, source="s", where="w", what="i", sev="info")], w) == []
+
+    def test_markdown_shows_hot_spots_only_for_long_windows(self):
+        w = make_window(None, 24, None, EST, now=NOW)
+        src = SourceResult("loki", events=[Event(ts=w.start + 7200 + i, source="loki", where="h",
+                                                 what="down", sev="crit") for i in range(3)])
+        md = render_markdown(BlackboxDump(window=w, sources=[src]))
+        assert "## Hot spots" in md and "zoom in: `atc blackbox --at" in md
+        short = make_window(None, 2, None, EST, now=NOW)
+        assert "## Hot spots" not in render_markdown(BlackboxDump(window=short, sources=[src]))
+        assert "hot_spots" in to_json(BlackboxDump(window=w, sources=[src]))
+
 
 def _dump() -> BlackboxDump:
     w = make_window("2026-12-22 03:10", 1, 30, EST, now=NOW)

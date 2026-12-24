@@ -5396,7 +5396,9 @@ def cmd_blackbox(
         help="Incident time to look at: 14:00, 'yesterday 14:00', '2026-12-23 14:00', or 26h (ago). "
              "Default: now.",
     ),
-    hours: float = typer.Option(2.0, "--hours", help="How far back from --at (or now) to look."),
+    hours: float | None = typer.Option(
+        None, "--hours", help="How far back from --at (or now) to look. Default: 24 without --at, 2 with it.",
+    ),
     after: float | None = typer.Option(
         None, "--after",
         help="Minutes after --at to include (default 30 with --at, so the recovery is visible; 0 without).",
@@ -5421,7 +5423,7 @@ def cmd_blackbox(
     Pi-hole, hosts that went silent), Proxmox, Home Assistant, UniFi and
     Uptime Kuma, then clusters repeats and writes a single report.
 
-      atc blackbox                         # last 2h
+      atc blackbox                         # last 24h, with hot spots to zoom into
       atc blackbox --at "yesterday 14:00"  # 12:00 → 14:30 yesterday
       atc blackbox --at 26h --hours 4 -o json --out -
     """

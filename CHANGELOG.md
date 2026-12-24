@@ -29,6 +29,10 @@ track breaking config/CLI changes.
   `--at` picks the incident time (`14:00`, `"yesterday 14:00"`,
   `"2026-12-22 03:10"`, `26h`), `--hours` how far back, `--after` how far past
   (default 30m with `--at`), `--tz` the zone for reading and printing times.
+  Without `--at` it scans the last 24 hours (with `--at`, 2 hours before) and
+  adds a "Hot spots" section: the busiest stretches, each with a ready-made
+  zoom-in command. Loki is read in 2-hour slices, each with its own line cap,
+  so a long window keeps its oldest hours.
   History comes from sources that keep it: Prometheus (alerts that fired,
   scrape targets down, host boots, container (re)starts and disappearances
   from cAdvisor, OOM kills, CPU/mem/disk peaks, gaps in Prometheus itself,

@@ -128,19 +128,26 @@ class Window:
         return datetime.fromtimestamp(ts, self.tz).isoformat(timespec="seconds")
 
 
+DEFAULT_HOURS_NO_AT = 24.0   # "something broke, not sure when": scan the whole day
+DEFAULT_HOURS_AT = 2.0       # incident time known: zoom in
+
+
 def make_window(
     at: str | None,
-    hours: float,
+    hours: float | None,
     after_minutes: float | None,
     tz: tzinfo,
     now: float | None = None,
 ) -> Window:
     """Window = [at - hours, at + after], clipped to now.
 
-    With no --at, the window ends now (after = 0). With --at, after defaults to
-    30 minutes so the recovery is in view too.
+    With no --at, the window ends now (after = 0) and covers the last 24 hours.
+    With --at, it covers 2 hours before and 30 minutes after, so the lead-up
+    and the recovery are both in view.
     """
     now = time.time() if now is None else now
+    if hours is None:
+        hours = DEFAULT_HOURS_AT if at else DEFAULT_HOURS_NO_AT
     if hours <= 0:
         raise ValueError("--hours must be positive")
     anchor = parse_when(at, now, tz) if at else None
@@ -742,11 +749,42 @@ def _baseline_counts(cfg, w: Window, clusters: list[Cluster], host_label: str = 
     return out
 
 
+LOKI_SLICE_S = 2 * 3600
+# A stream must normally write this many lines per bucket before an empty
+# stretch counts as "went quiet". Lower values flag hosts that just log in bursts.
+QUIET_MIN_NORMAL = 10
+
+
+def slices(start: float, end: float, size: float) -> list[tuple[float, float]]:
+    """Split [start, end] into consecutive pieces of at most `size` seconds."""
+    out = []
+    t = start
+    while t < end:
+        out.append((t, min(end, t + size)))
+        t += size
+    return out
+
+
 def _loki_rows(cfg, query: str, w: Window, limit: int) -> tuple[list[dict], bool]:
+    """Lines for `query` across the whole window. The window is fetched in
+    2-hour slices, each with its own `limit`, so a long window can't lose its
+    oldest hours (where an incident usually starts) to the line cap. Returns
+    (rows oldest-first, any slice hit its cap)."""
+    from concurrent.futures import ThreadPoolExecutor
+
     from lib.loki import fetch_lines
 
-    rows = fetch_lines(cfg.loki, query, since_s=w.seconds, until_s=0, limit=limit, now=w.end)
-    return rows, len(rows) >= limit
+    parts = slices(w.start, w.end, LOKI_SLICE_S)
+
+    def one(span):
+        a, b = span
+        return fetch_lines(cfg.loki, query, since_s=b - a, until_s=0, limit=limit, now=b)
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        results = list(ex.map(one, parts))
+    rows = [r for part in results for r in part]
+    rows.sort(key=lambda r: r["ts"])
+    return rows, any(len(part) >= limit for part in results)
 
 
 def _ts(row: dict) -> float:
@@ -768,7 +806,7 @@ def collect_loki(cfg, w: Window) -> SourceResult:
 
     # 1. Log volume per host: a busy host that goes quiet is often the outage.
     def volume():
-        step = pick_step(w.seconds, target_points=120, minimum=60)
+        step = pick_step(w.seconds, target_points=300, minimum=60)
         ctx_start = w.start - w.seconds  # equal stretch before the window = "normal"
         q = f'sum by (host, job) (count_over_time({{job=~".+"}}[{step}s]))'
         series = loki.metric_range(cfg.loki, q, ctx_start, w.end, step)
@@ -780,7 +818,7 @@ def collect_loki(cfg, w: Window) -> SourceResult:
             in_win = [(t, v) for t, v in vals if t >= w.start]
             totals[host] = totals.get(host, 0) + sum(v for _, v in in_win)
             normal = normal_rate(vals, w.start, step, ctx_start)
-            if normal < 3:
+            if normal < QUIET_MIN_NORMAL:
                 continue  # sparse stream: a quiet stretch is normal for it
             for a, b, frac, ongoing in quiet_spans(vals, w.start, w.end, step, normal,
                                                    min_span=max(600, 3 * step)):
@@ -799,7 +837,7 @@ def collect_loki(cfg, w: Window) -> SourceResult:
     def docker_errors():
         rows, trunc = _loki_rows(cfg, _DOCKER_ERR, w, 3000)
         if trunc:
-            truncated.append("container errors (3000)")
+            truncated.append("container errors (3000/slice)")
         data = [(_ts(x), f"{x['labels'].get('host', '?')}/{x['labels'].get('container', '?')}",
                  x["line"], "error") for x in rows]
         cl = cluster_lines(data)
@@ -820,7 +858,7 @@ def collect_loki(cfg, w: Window) -> SourceResult:
     def journals():
         rows, trunc = _loki_rows(cfg, _JOURNAL_BAD, w, 3000)
         if trunc:
-            truncated.append("journal (3000)")
+            truncated.append("journal (3000/slice)")
         data = []
         for x in rows:
             lb = x["labels"]
@@ -839,7 +877,7 @@ def collect_loki(cfg, w: Window) -> SourceResult:
              f'!~ `(?i){loki.NETWORK_LOG_EXCLUDE_TERM}`')
         rows, trunc = _loki_rows(cfg, q, w, 3000)
         if trunc:
-            truncated.append("syslog (3000)")
+            truncated.append("syslog (3000/slice)")
         data = []
         for x in rows:
             line = x["line"]
@@ -860,7 +898,7 @@ def collect_loki(cfg, w: Window) -> SourceResult:
              f'|exactly blocked|special domain|/etc/hosts|Apple iCloud)`')
         rows, trunc = _loki_rows(cfg, q, w, 2000)
         if trunc:
-            truncated.append("pihole (2000)")
+            truncated.append("pihole (2000/slice)")
         data = [(_ts(x), f"{x['labels'].get('host', '?')}/pihole", x["line"], "") for x in rows
                 if loki._PIHOLE_LOG_PATTERN.search(x["line"])]
         cl = cluster_lines(data)
@@ -874,8 +912,8 @@ def collect_loki(cfg, w: Window) -> SourceResult:
                       ("syslog", syslog), ("pihole", pihole)]:
         run(label, fn)
     if truncated:
-        r.notes.append("hit the line cap (newest lines kept, oldest dropped): " + ", ".join(truncated)
-                       + ". Narrow --hours, or use `atc logs` on the host.")
+        r.notes.append("a 2-hour slice hit its line cap (newest lines of that slice kept): "
+                       + ", ".join(truncated) + ". Zoom in with --at/--hours, or use `atc logs`.")
     if errors:
         r.error = "; ".join(errors)
     return r
@@ -1214,6 +1252,64 @@ async def collect_all(cfg: Config, window: Window, all_containers: bool = False)
     return dump
 
 
+# ── Hot spots ─────────────────────────────────────────────────────────────────
+
+@dataclass
+class HotSpot:
+    start: float
+    end: float
+    crit: int
+    warn: int
+    sources: list[str]
+    first: Event
+
+
+def hot_spots(events: list[Event], w: Window, top: int = 5) -> list[HotSpot]:
+    """Where in a long window to look first: time buckets with an unusual
+    amount of crit/warn activity (crit counts 5x), adjacent busy buckets merged,
+    ranked by score. Meant for "something broke, I don't know when"."""
+    bucket = max(900.0, w.seconds / 96)
+    scored = [e for e in events if e.sev in ("crit", "warn")]
+    if not scored:
+        return []
+    n = int(math.ceil(w.seconds / bucket))
+    score = [0] * n
+    members: list[list[Event]] = [[] for _ in range(n)]
+    for e in scored:
+        i = min(n - 1, max(0, int((e.ts - w.start) // bucket)))
+        score[i] += 5 if e.sev == "crit" else 1
+        members[i].append(e)
+    nonzero = sorted(v for v in score if v)
+    threshold = max(5, nonzero[int(0.75 * (len(nonzero) - 1))]) if nonzero else 5
+    spots: list[HotSpot] = []
+    i = 0
+    while i < n:
+        if score[i] < threshold:
+            i += 1
+            continue
+        j = i
+        while j + 1 < n and score[j + 1] >= threshold:
+            j += 1
+        evs = sorted((e for k in range(i, j + 1) for e in members[k]), key=lambda e: (SEV_RANK[e.sev], e.ts))
+        spots.append(HotSpot(
+            start=w.start + i * bucket, end=min(w.end, w.start + (j + 1) * bucket),
+            crit=sum(1 for e in evs if e.sev == "crit"), warn=sum(1 for e in evs if e.sev == "warn"),
+            sources=sorted({e.source for e in evs}), first=evs[0],
+        ))
+        i = j + 1
+    spots.sort(key=lambda s: -(5 * s.crit + s.warn))
+    return spots[:top]
+
+
+def zoom_command(spot: HotSpot, w: Window) -> str:
+    """`atc blackbox` invocation that zooms in on a hot spot."""
+    at = datetime.fromtimestamp(spot.end, w.tz).strftime("%Y-%m-%d %H:%M")
+    hours = max(0.5, math.ceil((spot.end - spot.start + 1800) / 1800) / 2)
+    zone = getattr(w.tz, "key", None)
+    tz = f" --tz {zone}" if zone else ""
+    return f'atc blackbox --at "{at}" --hours {hours:g}{tz}'
+
+
 # ── Rendering ─────────────────────────────────────────────────────────────────
 
 TIMELINE_CAP = 250
@@ -1268,12 +1364,27 @@ def render_markdown(dump: BlackboxDump) -> str:
     else:
         L.append(f"- {len(crit)} critical, {len(warn)} warning event(s) "
                  f"across {len({e.source for e in crit + warn})} source(s).")
-        for e in sorted(crit, key=lambda e: e.ts)[:8]:
+        # longest outages first, so a 6-hour silence isn't crowded out by short blips
+        top = sorted(crit, key=lambda e: -((e.end or e.ts) - e.ts))[:8]
+        for e in sorted(top, key=lambda e: e.ts):
             L.append(f"  {_event_line(e, w)[2:]}")
+        if len(crit) > 8:
+            L.append(f"  - … {len(crit) - 8} more critical event(s) in the timeline.")
     failed = [s for s in dump.sources if s.error]
     if failed:
         L.append(f"- Incomplete: {', '.join(s.name for s in failed)} had collection errors (see the end).")
     L.append("")
+
+    spots = hot_spots(events, w) if w.seconds > 4 * 3600 else []
+    if spots:
+        L.append("## Hot spots (busiest stretches, start here)")
+        L.append("")
+        for n_, sp in enumerate(spots, 1):
+            L.append(f"{n_}. `{w.fmt(sp.start)} → {w.fmt(sp.end)}` {sp.crit} CRIT, {sp.warn} WARN "
+                     f"({', '.join(sp.sources)})")
+            L.append(f"   - worst: {sp.first.where} · {sp.first.what[:160]}")
+            L.append(f"   - zoom in: `{zoom_command(sp, w)}`")
+        L.append("")
 
     L.append("## Timeline")
     L.append("")
@@ -1350,6 +1461,11 @@ def to_json(dump: BlackboxDump) -> dict:
             "info": sum(1 for e in events if e.sev == "info"),
             "sources_with_errors": [s.name for s in dump.sources if s.error],
         },
+        "hot_spots": [
+            {"start": w.iso(sp.start), "end": w.iso(sp.end), "crit": sp.crit, "warn": sp.warn,
+             "sources": sp.sources, "worst": ev(sp.first), "zoom": zoom_command(sp, w)}
+            for sp in hot_spots(events, w)
+        ],
         "events": [ev(e) for e in events],
         "background": [ev(e) for e in dump.all_background()],
         "sources": [
