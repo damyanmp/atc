@@ -5385,7 +5385,7 @@ def _bb_tz(name: str | None):
     try:
         return ZoneInfo(name)
     except (ZoneInfoNotFoundError, ValueError):
-        console.print(f"[red]❌  Unknown time zone {rich_escape(name)!s} (use e.g. America/Toronto)[/]")
+        console.print(f"[red]❌  Unknown time zone {rich_escape(name)!s} (use e.g. America/New_York)[/]")
         raise typer.Exit(2) from None
 
 

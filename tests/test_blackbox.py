@@ -315,7 +315,7 @@ def _dump() -> BlackboxDump:
     lk = SourceResult("loki", notes=["capped"])
     lk.events.append(Event(ts=w.start + 60, source="docker-log", where="nas/app", what="db locked",
                            sev="warn", count=3, end=w.start + 120, detail="not seen before"))
-    lk.background.append(Event(ts=w.start, end=w.end, source="journal", where="gripen", what="chronic",
+    lk.background.append(Event(ts=w.start, end=w.end, source="journal", where="node-a", what="chronic",
                                sev="warn", count=90))
     d = SourceResult("docker", state=["docker-1: 39/39 running"], error="boom")
     return BlackboxDump(window=w, sources=[p, lk, d])
@@ -554,14 +554,14 @@ class TestCli:
         return res, captured
 
     def test_writes_markdown_file(self, monkeypatch, tmp_path):
-        res, cap = self._run(monkeypatch, tmp_path, "--tz", "America/Toronto", "--hours", "3")
+        res, cap = self._run(monkeypatch, tmp_path, "--tz", "America/New_York", "--hours", "3")
         assert res.exit_code == 0, res.output
         files = list(tmp_path.glob("blackbox-*.md"))
         assert len(files) == 1 and "## Timeline" in files[0].read_text()
         assert cap["window"].seconds == 3 * 3600
 
     def test_json_to_stdout(self, monkeypatch, tmp_path):
-        res, cap = self._run(monkeypatch, tmp_path, "--at", "2026-12-22 03:10", "--tz", "America/Toronto",
+        res, cap = self._run(monkeypatch, tmp_path, "--at", "2026-12-22 03:10", "--tz", "America/New_York",
                              "-o", "json", "--out", "-")
         assert res.exit_code == 0, res.output
         body = res.stdout[res.stdout.index("{"):]
