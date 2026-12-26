@@ -7,6 +7,8 @@ track breaking config/CLI changes.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-26
+
 ### Added
 - `atc config validate [--config PATH] [--strict] [-o json] [--no-keyring]` —
   reads config.yaml without starting anything. Says which file was used and
