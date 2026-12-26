@@ -23,6 +23,7 @@ from lib.selfupdate import (
     remote_name_for_branch,
     remote_url,
     run_upgrade,
+    version_label,
 )
 
 
@@ -255,3 +256,33 @@ class TestRunUpgrade:
         status, log = run_upgrade(clone)
         assert status.up_to_date
         assert log == []
+
+
+# ── version labels (tags) ────────────────────────────────────────────────────
+
+class TestVersionLabel:
+    def test_untagged_is_empty(self, upstream_and_clone):
+        _, clone = upstream_and_clone
+        assert version_label(clone) == ""
+
+    def test_exact_tag(self, upstream_and_clone):
+        _, clone = upstream_and_clone
+        _git(["tag", "-a", "v1.2.0", "-m", "v1.2.0"], clone)
+        assert version_label(clone) == "v1.2.0"
+
+    def test_commits_past_tag(self, upstream_and_clone):
+        _, clone = upstream_and_clone
+        _git(["tag", "-a", "v1.2.0", "-m", "v1.2.0"], clone)
+        _commit(clone, "a.txt", "a", "one")
+        _commit(clone, "b.txt", "b", "two")
+        assert version_label(clone) == "v1.2.0+2"
+
+    def test_status_reports_local_and_remote_tags(self, upstream_and_clone):
+        remote, clone = upstream_and_clone
+        _git(["tag", "-a", "v1.0.0", "-m", "v1.0.0"], remote)
+        _commit(remote, "file.txt", "v2", "release two")
+        _git(["tag", "-a", "v2.0.0", "-m", "v2.0.0"], remote)
+        status = check_for_updates(clone)
+        # fetch --tags brings both tags; local HEAD sits on v1.0.0
+        assert status.current_version == "v1.0.0"
+        assert status.latest_version == "v2.0.0"

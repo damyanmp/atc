@@ -6,6 +6,7 @@ and guests automatically — no need to query each node separately.
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from dataclasses import dataclass, field
 
@@ -509,17 +510,32 @@ def find_backup_storage(cfg: ProxmoxClusterConfig, node: str) -> str | None:
 # ── SSH key injection ──────────────────────────────────────────────────────────
 
 def ssh_key_inject_script(pubkey: str, user: str = "root") -> str:
-    """Build an idempotent shell script that appends pubkey to a user's authorized_keys."""
+    """Build an idempotent shell script that appends pubkey to a user's authorized_keys.
+
+    Runs as root inside the guest. Fails (non-zero, message on stderr) if the
+    user doesn't exist, instead of writing keys into a /home/<user> nobody
+    logs in as. Home comes from the passwd entry, and .ssh is chowned to the
+    user so sshd's StrictModes accepts it.
+    """
     key = pubkey.strip()
-    home = "/root" if user == "root" else f"/home/{user}"
-    ssh_dir = f"{home}/.ssh"
-    auth_keys = f"{ssh_dir}/authorized_keys"
+    if not re.fullmatch(r"[a-z_][a-z0-9_.-]*\$?", user, re.IGNORECASE):
+        raise ValueError(f"invalid user name: {user!r}")
+    if "'" in key or "\n" in key:
+        raise ValueError("public key contains a quote or newline")
     return (
-        f"mkdir -p {ssh_dir} && "
-        f"chmod 700 {ssh_dir} && "
-        f"grep -qxF '{key}' {auth_keys} 2>/dev/null "
-        f"|| echo '{key}' >> {auth_keys} && "
-        f"chmod 600 {auth_keys}"
+        "set -e; "
+        f"if ! id -u {user} >/dev/null 2>&1; then "
+        f"echo \"user '{user}' does not exist on this guest\" >&2; exit 3; fi; "
+        f"home=$(getent passwd {user} 2>/dev/null | cut -d: -f6); "
+        f"[ -n \"$home\" ] || home=$(awk -F: '$1==\"{user}\"{{print $6}}' /etc/passwd); "
+        f"[ -n \"$home\" ] || {{ echo \"no home directory for '{user}'\" >&2; exit 3; }}; "
+        f"grp=$(id -gn {user}); "
+        "mkdir -p \"$home/.ssh\"; "
+        "touch \"$home/.ssh/authorized_keys\"; "
+        f"grep -qxF '{key}' \"$home/.ssh/authorized_keys\" "
+        f"|| echo '{key}' >> \"$home/.ssh/authorized_keys\"; "
+        "chmod 700 \"$home/.ssh\"; chmod 600 \"$home/.ssh/authorized_keys\"; "
+        f"chown {user}:\"$grp\" \"$home/.ssh\" \"$home/.ssh/authorized_keys\""
     )
 
 

@@ -79,7 +79,14 @@ from lib.proxmox import (
 from lib.beszel import fetch_systems as fetch_beszel
 from lib.hosts import NormalizedHost, merge_hosts
 from lib.tls import check_all_certs, CertStatus
-from lib.ssh import UpdateTarget, run_command, stream_command
+from lib.ssh import (
+    UpdateTarget,
+    auth_failure_hint,
+    client_key_files,
+    is_auth_failure,
+    run_command,
+    stream_command,
+)
 from lib.prometheus import query as prom_query, query_range as prom_query_range, list_metric_names as prom_list_names
 from screens.scripts import _find_scripts, _get_script_description
 
@@ -469,8 +476,10 @@ def _fmt_io(read: int, write: int) -> str:
     return f"{_fmt_bytes(read)}r {_fmt_bytes(write)}w"
 
 
-def _fmt_bps(recv: float, sent: float, *, rx_label: str = "↓", tx_label: str = "↑") -> str:
-    """Format bytes-per-second rates as 'X↓ X↑'. Returns '—' if both are zero."""
+def _fmt_bps(recv: float | None, sent: float | None, *, rx_label: str = "↓", tx_label: str = "↑") -> str:
+    """Format bytes-per-second rates as 'X↓ X↑'. '?' if not reported, '—' if both zero."""
+    if recv is None or sent is None:
+        return "[dim]?[/]"
     if recv == 0.0 and sent == 0.0:
         return "[dim]—[/]"
     return f"{_fmt_bytes(int(recv))}{rx_label} {_fmt_bytes(int(sent))}{tx_label}"
@@ -521,7 +530,7 @@ def _render_cluster_grouped(
             mem = _fmt_pct(h.mem_pct / 100) if h.online else "[dim]—[/]"
             disk = _fmt_pct(h.disk_pct / 100) if h.disk_available else "[dim]—[/]"
             # Prefer Beszel rate data; fall back to Proxmox cumulative
-            if h.online and h.source == "merged":
+            if h.online and h.source == "merged" and h.bz_net_recv_bps is not None:
                 diskio = _fmt_bps(h.bz_disk_read_bps, h.bz_disk_write_bps, rx_label="r", tx_label="w")
                 netio = _fmt_bps(h.bz_net_recv_bps, h.bz_net_sent_bps)
             elif h.online:
@@ -2190,6 +2199,9 @@ def _print_update_summary(
                 console.print(f"\n[red]❌  {guest_name} ({target.host}) — last output:[/]")
                 for l in relevant:
                     console.print(f"    [dim]{l}[/]")
+                if any(is_auth_failure(ln) for ln in relevant):
+                    short = guest_name.split(" (")[0]
+                    console.print(f"    [yellow]→ {auth_failure_hint(user, short)}[/]")
         if needs_reboot:
             console.print(f"\n[yellow]⚠️  {guest_name} requires a reboot[/] [dim]({needs_reboot})[/]")
             console.print(f"    ssh {user}@{target.host} reboot")
@@ -2283,7 +2295,10 @@ _UPDATE_CMD_VERBOSE = (
 @app.command("push-key")
 def push_key(
     selector: str = typer.Argument("*", help="Name (substring), tag, VMID, or '*' for all"),
-    key_file: str | None = typer.Option(None, "--key-file", "-k", help="Public key file (default: auto-detect)"),
+    key_file: str | None = typer.Option(
+        None, "--key-file", "-k",
+        help="Public key file (default: ssh.key_file + .pub, the key atc logs in with)",
+    ),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation"),
 ) -> None:
     """Push your SSH public key to guests without needing existing SSH access.
@@ -2294,19 +2309,25 @@ def push_key(
     Target user defaults to [cyan]ssh.default_user[/] in config, overridable
     per-guest via [cyan]ssh.guest_users[/] or [bold]atc get push-key[/] --user.
     Run once to unlock [bold]atc update hosts[/] for community-spun LXCs.
+    After pushing, atc logs in once to prove the key works.
     """
     cfg = _load()
 
-    # Resolve public key file
+    # Resolve public key file. Default: the .pub of the first private key
+    # atc actually logs in with (ssh.key_file first), so the pushed key and
+    # the key atc offers can't drift apart.
     if key_file:
         pub_path = Path(key_file).expanduser()
     else:
-        for candidate in ["~/.ssh/id_ed25519.pub", "~/.ssh/id_rsa.pub"]:
-            pub_path = Path(candidate).expanduser()
+        for priv in client_key_files(cfg.ssh):
+            pub_path = Path(priv + ".pub")
             if pub_path.exists():
                 break
         else:
-            console.print("[red]No public key found. Create ~/.ssh/id_ed25519.pub or pass --key-file.[/]")
+            console.print(
+                f"[red]No public key found next to ssh.key_file ({cfg.ssh.key_file}) "
+                "or the default ~/.ssh/id_* keys. Pass --key-file.[/]"
+            )
             raise typer.Exit(1)
 
     if not pub_path.exists():
@@ -2350,10 +2371,32 @@ def push_key(
             else:
                 # QEMU VM — use guest agent exec API
                 ok, msg = push_ssh_key_qemu(cfg.proxmox, g.node, g.vmid, pubkey, user=target_user)
-        if ok:
-            console.print(f"  ✅ {g.name} [dim]({kind} #{g.vmid})[/]")
-        else:
+        if not ok:
             console.print(f"  ❌ {g.name} [dim]({kind} #{g.vmid})[/] — [red]{msg}[/]")
+            failed += 1
+            continue
+        # Prove it: log in the way `atc update hosts` will.
+        with console.status(f"  [bold]{g.name}[/] [dim]testing login as {target_user}…[/]"):
+            ip = get_node_ip(cfg.proxmox, g.node, g.vmid, g.type)
+            check = asyncio.run(run_command(ip, "true", cfg.ssh, user=target_user)) if ip else None
+        if check is None:
+            console.print(
+                f"  ⚠️  {g.name} [dim]({kind} #{g.vmid})[/] — key pushed; no IP from Proxmox, login not tested"
+            )
+        elif check.success:
+            console.print(f"  ✅ {g.name} [dim]({kind} #{g.vmid}) — login as {target_user}@{ip} works[/]")
+        else:
+            err = check.stderr.strip()
+            console.print(
+                f"  ❌ {g.name} [dim]({kind} #{g.vmid})[/] — key pushed but login as "
+                f"{target_user}@{ip} failed: [red]{err}[/]"
+            )
+            if is_auth_failure(err):
+                console.print(
+                    f"     [dim]pushed {pub_path}; atc offers: "
+                    f"{', '.join(client_key_files(cfg.ssh)) or 'ssh-agent only'}. "
+                    "Check sshd's PermitRootLogin / AuthorizedKeysFile on the guest.[/]"
+                )
             failed += 1
 
     console.print()
@@ -6510,6 +6553,11 @@ def show_tree() -> None:
 
 # ── upgrade ───────────────────────────────────────────────────────────────────
 
+def _ver(version: str, commit: str) -> str:
+    """'v0.5.0 (1a2b3c4)' — tag first when there is one, commit always."""
+    return f"[bold]{version}[/] [cyan]({commit})[/]" if version else f"[cyan]{commit}[/] [dim](untagged)[/]"
+
+
 @app.command("upgrade")
 def cmd_upgrade(
     check: bool = typer.Option(False, "--check", help="Only check for updates, don't pull"),
@@ -6545,7 +6593,8 @@ def cmd_upgrade(
 
     console.print(f"[dim]Remote:[/]  {status.remote_name}  {status.remote_url}")
     console.print(f"[dim]Branch:[/]  {status.branch}")
-    console.print(f"[dim]Current:[/] {status.current_commit}")
+    console.print(f"[dim]Current:[/] {_ver(status.current_version, status.current_commit)}")
+    console.print(f"[dim]Latest:[/]  {_ver(status.latest_version, status.latest_commit)}")
 
     if status.up_to_date:
         console.print("[green]✓[/] Already up to date.")
@@ -6602,7 +6651,7 @@ def cmd_upgrade(
         for line in log:
             console.print(f"  [dim]{line}[/]")
 
-    console.print(f"\n[green]✓[/] Updated to [cyan]{new_status.current_commit}[/].")
+    console.print(f"\n[green]✓[/] Updated to {_ver(new_status.current_version, new_status.current_commit)}.")
     console.print("[dim]Dependencies synced via uv.[/]")
 
 

@@ -38,14 +38,14 @@ class NormalizedHost:
     uptime: int           # seconds; 0 = not available
     tags: str             # Proxmox tags; "" for standalone
     source: str           # "proxmox", "beszel", "merged"
-    # Beszel rate metrics (bytes/s, live from agent; 0.0 = not available)
-    bz_net_recv_bps: float = 0.0
-    bz_net_sent_bps: float = 0.0
-    bz_disk_read_bps: float = 0.0
-    bz_disk_write_bps: float = 0.0
-    # Beszel memory absolute (MiB; 0 = not available)
-    bz_mem_used_mib: float = 0.0
-    bz_mem_total_mib: float = 0.0
+    # Beszel rate metrics (bytes/s, live from agent; None = not reported)
+    bz_net_recv_bps: float | None = None
+    bz_net_sent_bps: float | None = None
+    bz_disk_read_bps: float | None = None
+    bz_disk_write_bps: float | None = None
+    # Beszel memory absolute (MiB; None = not reported)
+    bz_mem_used_mib: float | None = None
+    bz_mem_total_mib: float | None = None
 
     @property
     def online(self) -> bool:
@@ -130,12 +130,12 @@ def merge_hosts(
             disk_write=g.disk_write,
             net_in=g.net_in,
             net_out=g.net_out,
-            bz_net_recv_bps=bz.net_recv_bps if bz else 0.0,
-            bz_net_sent_bps=bz.net_sent_bps if bz else 0.0,
-            bz_disk_read_bps=bz.disk_read_bps if bz else 0.0,
-            bz_disk_write_bps=bz.disk_write_bps if bz else 0.0,
-            bz_mem_used_mib=bz.mem_used_mib if bz else 0.0,
-            bz_mem_total_mib=bz.mem_total_mib if bz else 0.0,
+            bz_net_recv_bps=bz.net_recv_bps if bz else None,
+            bz_net_sent_bps=bz.net_sent_bps if bz else None,
+            bz_disk_read_bps=bz.disk_read_bps if bz else None,
+            bz_disk_write_bps=bz.disk_write_bps if bz else None,
+            bz_mem_used_mib=bz.mem_used_mib if bz else None,
+            bz_mem_total_mib=bz.mem_total_mib if bz else None,
             uptime=g.uptime,
             tags=g.tags,
             source=source,
@@ -158,12 +158,12 @@ def merge_hosts(
             disk_write=0,
             net_in=0,
             net_out=0,
-            bz_net_recv_bps=bz.net_recv_bps if bz.online else 0.0,
-            bz_net_sent_bps=bz.net_sent_bps if bz.online else 0.0,
-            bz_disk_read_bps=bz.disk_read_bps if bz.online else 0.0,
-            bz_disk_write_bps=bz.disk_write_bps if bz.online else 0.0,
-            bz_mem_used_mib=bz.mem_used_mib if bz.online else 0.0,
-            bz_mem_total_mib=bz.mem_total_mib if bz.online else 0.0,
+            bz_net_recv_bps=bz.net_recv_bps if bz.online else None,
+            bz_net_sent_bps=bz.net_sent_bps if bz.online else None,
+            bz_disk_read_bps=bz.disk_read_bps if bz.online else None,
+            bz_disk_write_bps=bz.disk_write_bps if bz.online else None,
+            bz_mem_used_mib=bz.mem_used_mib if bz.online else None,
+            bz_mem_total_mib=bz.mem_total_mib if bz.online else None,
             uptime=bz.uptime_seconds,
             tags="",
             source="beszel",
