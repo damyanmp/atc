@@ -41,6 +41,9 @@ track breaking config/CLI changes.
   every guest back to the network controller at once, and that burst can hang
   a UniFi Network app.
 - `atc update nodes` ends with a hint to reboot nodes one at a time.
+- `atc upgrade` shows the release tag for the local checkout and the remote
+  tip (`Current: v0.5.0 (1a2b3c4)`, `v0.5.0+3` = three commits past the tag),
+  and fetches tags so the remote's label is current.
 
 ### Changed
 - `atc blackbox` rewritten to look at a past incident, not just "now".
@@ -85,6 +88,34 @@ track breaking config/CLI changes.
   502 means UniFi OS is up but the Network app behind it is hung. The lib now
   raises `UniFiError`, a `RuntimeError` subclass, so existing callers still
   catch it.
+- Beszel: Net I/O and Disk I/O always showed "—". Agents 0.21+ no longer put
+  network/disk rates, memory/swap sizes or disk size in `systems.info`; atc
+  now reads them from the newest 1-minute `system_stats` record. Network is
+  the sum of physical NICs from `ni` (`b` counts bonds/bridges/tunnels on top
+  of their member NICs, doubling the figure on bonded hosts), falling back to
+  `b`, then the pre-0.13 MB/s keys. `info.dt` is a temperature on 0.21, not
+  disk total, and is no longer read as one. A value the agent didn't report
+  is `None` and shows as "?", not as zero traffic; merged guests without
+  Beszel rates fall back to Proxmox's counters.
+- `atc push-key` pushed `~/.ssh/id_ed25519.pub` whenever it existed, even when
+  atc logged in with a different key, then reported success. It now pushes
+  the `.pub` of the key atc logs in with (`ssh.key_file` first; `-k` still
+  overrides) and logs in once afterwards to prove it: ❌ with the reason,
+  the pushed key and the offered keys if the login fails.
+- `ssh.key_file` was never passed to the SSH client. atc now offers it first,
+  followed by the default `~/.ssh/id_*` keys and the ssh-agent, so pinning a
+  key never drops one that worked before. Passphrase-protected key files are
+  skipped instead of failing the connection.
+- Key injection for a non-root user wrote to `/home/<user>/.ssh` as root even
+  when the user didn't exist, and left the files root-owned (sshd rejects
+  that). It now fails with "user does not exist", takes the home directory
+  from the passwd entry, and chowns `.ssh` to the user. Unsafe user names or
+  keys are rejected.
+- `atc update hosts`: a refused login now prints which user was used, where
+  that comes from (`ssh.guest_users` / `guest_users.yaml`) and the
+  `atc push-key` command.
+- The `atc radar` update screen ignored `ssh.guest_users` and always logged in
+  as `ssh.default_user`.
 
 ## [0.4.0] - 2026-12-16
 

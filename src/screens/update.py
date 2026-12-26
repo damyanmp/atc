@@ -138,7 +138,7 @@ class UpdateScreen(Screen):
                 targets.append(UpdateTarget(
                     name=name,
                     host=host or name,
-                    user=self.config.ssh.default_user,
+                    user=self.config.ssh.guest_user(name) or self.config.ssh.default_user,
                 ))
         return targets
 

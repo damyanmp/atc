@@ -35,6 +35,8 @@ class UpgradeStatus:
     dirty: bool
     diverged: bool = False
     dirty_files: list[str] = field(default_factory=list)
+    current_version: str = ""   # e.g. "v0.5.0" or "v0.5.0+3" (3 commits past the tag); "" if untagged
+    latest_version: str = ""
 
 
 def repo_root(start: Path | None = None) -> Path:
@@ -87,8 +89,22 @@ def commit_hash(root: Path, ref: str = "HEAD") -> str:
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
+def version_label(root: Path, ref: str = "HEAD") -> str:
+    """Nearest release tag reachable from `ref`: "v0.5.0" when `ref` is the
+    tagged commit, "v0.5.0+3" when it's 3 commits past it, "" with no tags."""
+    r = _run(["git", "describe", "--tags", "--long", "--match", "v*", ref], root)
+    if r.returncode != 0:
+        return ""
+    # "v0.5.0-3-g1a2b3c4" — rsplit so tags containing "-" survive
+    parts = r.stdout.strip().rsplit("-", 2)
+    if len(parts) != 3:
+        return ""
+    tag, ahead = parts[0], parts[1]
+    return tag if ahead == "0" else f"{tag}+{ahead}"
+
+
 def fetch(root: Path, remote: str, timeout: int = 30) -> None:
-    r = _run(["git", "fetch", remote], root, timeout=timeout)
+    r = _run(["git", "fetch", "--tags", remote], root, timeout=timeout)
     if r.returncode != 0:
         raise RuntimeError(f"git fetch {remote} failed: {r.stderr.strip()}")
 
@@ -156,6 +172,8 @@ def check_for_updates(root: Path | None = None, remote_url_override: str | None 
         dirty=bool(dirty),
         diverged=diverged,
         dirty_files=dirty,
+        current_version=version_label(root),
+        latest_version=version_label(root, f"{remote}/{branch}"),
     )
 
 

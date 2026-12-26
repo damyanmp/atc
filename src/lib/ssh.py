@@ -2,12 +2,59 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 
 import asyncssh
 
 from config import SSHConfig
+
+
+# asyncssh's own default identity files, in its order.
+_DEFAULT_KEY_FILES = ("~/.ssh/id_ed25519_sk", "~/.ssh/id_ecdsa_sk", "~/.ssh/id_ed448",
+                      "~/.ssh/id_ed25519", "~/.ssh/id_ecdsa", "~/.ssh/id_rsa")
+
+
+def client_key_files(ssh_cfg: SSHConfig) -> list[str]:
+    """Private key files atc offers, configured `ssh.key_file` first.
+
+    Defaults are kept after it, so pinning a key never removes one that
+    worked before. The ssh-agent is still offered too (asyncssh tries agent
+    keys before these files).
+    """
+    files: list[str] = []
+    for f in (ssh_cfg.key_file, *_DEFAULT_KEY_FILES):
+        if not f:
+            continue
+        path = os.path.expanduser(f)
+        if os.path.isfile(path) and path not in files:
+            files.append(path)
+    return files
+
+
+def _connect_kwargs(ssh_cfg: SSHConfig) -> dict:
+    """asyncssh.connect kwargs for key selection. Empty (= asyncssh defaults)
+    when no key file exists on disk."""
+    files = client_key_files(ssh_cfg)
+    if not files:
+        return {}
+    # ignore_encrypted: skip passphrase-protected files instead of failing the
+    # whole connection (an agent usually holds those keys already).
+    return {"client_keys": files, "ignore_encrypted": True}
+
+
+def is_auth_failure(text: str) -> bool:
+    t = text.lower()
+    return "permission denied" in t or "authentication failed" in t
+
+
+def auth_failure_hint(user: str, guest_name: str) -> str:
+    """One-line next step after a key login is refused."""
+    return (
+        f"logged in as '{user}' — wrong user? fix it under ssh.guest_users or in "
+        f"guest_users.yaml next to config.yaml. Right user? run: atc push-key {guest_name} -y"
+    )
 
 
 @dataclass
@@ -38,6 +85,7 @@ async def run_command(
             username=effective_user,
             known_hosts=known_hosts,
             connect_timeout=ssh_cfg.connect_timeout,
+            **_connect_kwargs(ssh_cfg),
         ) as conn:
             result = await conn.run(command, check=False)
             return CommandResult(
@@ -72,6 +120,7 @@ async def stream_command(
             username=effective_user,
             known_hosts=known_hosts,
             connect_timeout=ssh_cfg.connect_timeout,
+            **_connect_kwargs(ssh_cfg),
         ) as conn:
             async with conn.create_process(command) as process:
                 async for line in process.stdout:
