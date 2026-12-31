@@ -22,6 +22,15 @@ track breaking config/CLI changes.
   run and a warning in `atc config validate`. Next minor (0.7.0): `atc acars`
   raises a WARN while it's configured. Removal planned in 0.8.0.
 
+### Fixed
+- Keychain failures no longer dump a Python traceback. `atc secrets set/delete`
+  (and anything else touching the keyring) print one line saying what failed and
+  how to fix it, including macOS `-25244` (an item created by an older atc Python):
+  the exact `security delete-generic-password` command plus the follow-up step.
+  `atc secrets set` also says when the value was saved but the index update failed.
+- `atc secrets delete` no longer reports a key the keychain refused to delete
+  as "not found".
+
 ## [0.5.0] - 2026-12-26
 
 ### Added

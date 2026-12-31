@@ -1027,26 +1027,99 @@ def _maybe_init_encrypted_keyring() -> None:
         encrypted_keyring_init()
 
 
+class SecretStoreError(Exception):
+    """A keyring write/delete failed. Carries what failed and how to fix it, so the
+    CLI can print one clear message instead of a backend traceback.
+
+    `item` is the keychain account that failed (the secret's own name, or one of
+    atc's bookkeeping entries like `__index__`); `done` says whether the secret
+    itself was already stored (set) or removed (delete) before the failure.
+    """
+
+    def __init__(self, op: str, key: str, item: str, cause: Exception, done: bool) -> None:
+        self.op, self.key, self.item, self.cause, self.done = op, key, item, cause, done
+        super().__init__(self.summary())
+
+    def summary(self) -> str:
+        if self.op == "set":
+            if self.done:
+                return (f"Stored '{self.key}', but updating atc's keychain entry "
+                        f"'{self.item}' failed — `atc secrets list` may not show it.")
+            return f"Could not store '{self.key}' in the keychain."
+        if self.done:
+            return (f"Deleted '{self.key}', but updating atc's keychain entry "
+                    f"'{self.item}' failed — `atc secrets list` may still show it.")
+        return f"Could not delete '{self.key}' from the keychain."
+
+    def hint(self) -> str:
+        return keyring_error_hint(self.cause, self.item)
+
+
+def keyring_error_hint(cause: BaseException, item: str = "") -> str:
+    """Plain-language reason + fix for a keyring backend error."""
+    text = str(cause)
+    if "-25244" in text:
+        # errSecInvalidOwnerEdit: the item was created by a different program
+        # (typically atc's venv Python before it was rebuilt), and macOS won't let
+        # this one replace it. Deleting the item lets the current Python recreate it.
+        target = item or "<item>"
+        follow = ("then `atc secrets scan`" if target.startswith("__")
+                  else f"then `atc secrets set {target}` again")
+        return (
+            "macOS refused to change a keychain item created by a different program "
+            "(errSecInvalidOwnerEdit, -25244 — usually after atc's Python was rebuilt). "
+            f"Fix: `security delete-generic-password -s {KEYCHAIN_SERVICE} -a {target}`, {follow}."
+        )
+    if isinstance(cause, keyring.errors.KeyringLocked):
+        return "The keychain is locked or access was denied. Unlock it and retry."
+    return f"Keyring backend error: {text}"
+
+
 def secret_set(key: str, value: str, local_only: bool | None = None) -> None:
     """Store a secret. If local_only is given, sets/updates the local-only
     flag for this key; if None, leaves any existing flag untouched (defaults
     to not-local-only for brand-new keys).
+
+    Raises SecretStoreError (never a raw backend error) when the keyring refuses a write.
     """
     _maybe_init_encrypted_keyring()
-    keyring.set_password(KEYCHAIN_SERVICE, key, value)
-    _index_add(key)
+    try:
+        keyring.set_password(KEYCHAIN_SERVICE, key, value)
+    except keyring.errors.KeyringError as e:
+        raise SecretStoreError("set", key, key, e, done=False) from e
+    try:
+        _index_add(key)
+    except keyring.errors.KeyringError as e:
+        raise SecretStoreError("set", key, "__index__", e, done=True) from e
     if local_only is not None:
-        secret_set_local_only(key, local_only)
+        try:
+            secret_set_local_only(key, local_only)
+        except keyring.errors.KeyringError as e:
+            raise SecretStoreError("set", key, _LOCAL_ONLY_INDEX_KEY, e, done=True) from e
 
 
 def secret_delete(key: str) -> bool:
+    """Delete a secret. False if it doesn't exist; SecretStoreError if the
+    keyring refuses (macOS reports both as the same exception type)."""
     try:
         keyring.delete_password(KEYCHAIN_SERVICE, key)
+    except keyring.errors.PasswordDeleteError as e:
+        try:
+            still_there = keyring.get_password(KEYCHAIN_SERVICE, key) is not None
+        except keyring.errors.KeyringError:
+            still_there = True
+        if not still_there:
+            return False
+        raise SecretStoreError("delete", key, key, e, done=False) from e
+    try:
         _index_remove(key)
+    except keyring.errors.KeyringError as e:
+        raise SecretStoreError("delete", key, "__index__", e, done=True) from e
+    try:
         _local_only_remove(key)
-        return True
-    except keyring.errors.PasswordDeleteError:
-        return False
+    except keyring.errors.KeyringError as e:
+        raise SecretStoreError("delete", key, _LOCAL_ONLY_INDEX_KEY, e, done=True) from e
+    return True
 
 
 # ── local_only flag: marks a secret as never to be surfaced to an AI model ──

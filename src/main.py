@@ -210,15 +210,26 @@ def main() -> None:
             c for c in _orig_list_commands(ctx) if c != "up"
         ]
 
-    # Auth gate — skip for `atc auth` subcommands so the user can set/clear PIN
-    # without being asked for the PIN they're trying to configure.
-    raw_args = sys.argv[1:]
-    _auth_exempt = raw_args and raw_args[0] == "auth"
-    if not _auth_exempt:
-        from auth import require_auth
-        require_auth()
+    # Keyring failures (e.g. macOS -25244 after the venv's Python changed) print one
+    # clear line with the fix instead of a backend traceback.
+    import keyring.errors
+    from config import SecretStoreError, keyring_error_hint
+    try:
+        # Auth gate — skip for `atc auth` subcommands so the user can set/clear PIN
+        # without being asked for the PIN they're trying to configure.
+        raw_args = sys.argv[1:]
+        _auth_exempt = raw_args and raw_args[0] == "auth"
+        if not _auth_exempt:
+            from auth import require_auth
+            require_auth()
 
-    click_app(standalone_mode=True)
+        click_app(standalone_mode=True)
+    except SecretStoreError as e:
+        print(f"✗ {e.summary()}\n  {e.hint()}", file=sys.stderr)
+        sys.exit(1)
+    except keyring.errors.KeyringError as e:
+        print(f"✗ Keychain error.\n  {keyring_error_hint(e)}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
