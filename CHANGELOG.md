@@ -7,6 +7,21 @@ track breaking config/CLI changes.
 
 ## [Unreleased]
 
+### Changed
+- Beszel: a static API key (`beszel.api_key`, hub 0.22+ Settings > API Keys)
+  is now the preferred auth and wins when both it and email/password are set.
+  No login request is made when the key is set. `atc init` asks for the key
+  first; `config.yaml.example` leads with it.
+- Beszel: a hub that returns 0 systems is now reported as an error (dead,
+  revoked or unshared API key) instead of a quiet, clean result.
+- `atc acars`: the API-key expiry warning points at Settings > API Keys, and
+  only checks expiry when the key is the auth in use.
+
+### Deprecated
+- Beszel `email`/`password` auth. It keeps working, with one stderr line per
+  run and a warning in `atc config validate`. Next minor (0.7.0): `atc acars`
+  raises a WARN while it's configured. Removal planned in 0.8.0.
+
 ## [0.5.0] - 2026-12-26
 
 ### Added

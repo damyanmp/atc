@@ -4909,7 +4909,7 @@ def _acars_fetch_beszel(
 
     result: list[dict] = []
 
-    days_left = _jwt_exp_days_remaining(cfg.api_key)
+    days_left = _jwt_exp_days_remaining(cfg.api_key) if cfg.auth_mode == "api_key" else None
     if days_left is not None:
         if days_left < 0:
             result.append({
@@ -4918,7 +4918,7 @@ def _acars_fetch_beszel(
             })
         elif days_left <= token_warn_days:
             result.append({
-                "text": f"beszel-api-key — expires in {days_left:.1f}d, regenerate via PocketBase _superusers Impersonate",
+                "text": f"beszel-api-key — expires in {days_left:.1f}d, create a new key in Beszel > Settings > API Keys",
                 "severity": "WARN",
             })
 
@@ -5410,7 +5410,7 @@ def cmd_acars(
     beszel_mem_crit: float = typer.Option(95.0, "--beszel-mem-crit", help="Critical when Beszel host Mem % ≥ this"),
     beszel_disk_warn: float = typer.Option(85.0, "--beszel-disk-warn", help="Warn when Beszel host Disk % ≥ this"),
     beszel_disk_crit: float = typer.Option(95.0, "--beszel-disk-crit", help="Critical when Beszel host Disk % ≥ this"),
-    beszel_token_warn_days: int = typer.Option(14, "--beszel-token-warn-days", help="Warn when beszel-api-key expires within N days"),
+    beszel_token_warn_days: int = typer.Option(14, "--beszel-token-warn-days", help="Warn when the Beszel API key expires within N days"),
     output: str = typer.Option("table", "-o", "--output", help="table | json"),
     strict: bool = typer.Option(
         False, "--strict",

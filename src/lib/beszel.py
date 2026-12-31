@@ -1,6 +1,10 @@
 """Beszel hub API client — system health metrics.
 
-Beszel is built on PocketBase. Auth uses a Bearer token (API key).
+Beszel is built on PocketBase. Auth uses a Bearer token. Preferred: a static
+API key (hub 0.22+ Settings > API Keys, or a PocketBase "Impersonate" token on
+older hubs). Deprecated fallback: email+password, logged in on every call.
+A bad, expired or revoked token gets no 401 on the list endpoints — the hub
+just returns 0 systems — so an empty systems list is treated as an error.
 
 Two collections are read:
 
@@ -33,6 +37,7 @@ NICs are all listed), so network rates prefer the sum of physical NICs from
 from __future__ import annotations
 
 import re
+import sys
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
@@ -49,24 +54,43 @@ _PHYS_NIC = re.compile(r"^(en|eth|wl|ww)")
 _STATS_WINDOW = timedelta(minutes=3)
 
 
+_EMPTY_SYSTEMS_ERROR = (
+    "hub returned 0 systems — API key invalid, expired or revoked, "
+    "or the key's user isn't added to any system"
+)
+_login_warned = False
+
+
+def _warn_login_deprecated() -> None:
+    """One stderr line per process. Never stdout — `-o json` output must stay clean."""
+    global _login_warned
+    if _login_warned:
+        return
+    _login_warned = True
+    print(
+        "beszel: email/password auth is deprecated — switch to an API key; "
+        "see `atc config validate`",
+        file=sys.stderr,
+    )
+
+
 async def _resolve_token(cfg: BeszelConfig, client: httpx.AsyncClient) -> str:
     """Get a bearer token for this call.
 
-    Prefers minting a fresh one via PocketBase's auth-with-password using
-    stored email+password — this never expires because a new token is
-    obtained on every single call, so there's nothing sitting around to go
-    stale. Falls back to the legacy static api_key (a pre-generated JWT that
-    WILL eventually expire) only if no login creds are configured.
+    The static api_key wins whenever it is set: no login request is made.
+    Without one, falls back to the deprecated email+password login
+    (PocketBase auth-with-password, a fresh token per call).
     """
-    if cfg.has_login:
-        resp = await client.post(
-            f"{cfg.base_url}/api/collections/users/auth-with-password",
-            json={"identity": cfg.email, "password": cfg.password},
-            timeout=10,
-        )
-        resp.raise_for_status()
-        return resp.json()["token"]
-    return cfg.api_key
+    if cfg.auth_mode == "api_key":
+        return cfg.api_key
+    _warn_login_deprecated()
+    resp = await client.post(
+        f"{cfg.base_url}/api/collections/users/auth-with-password",
+        json={"identity": cfg.email, "password": cfg.password},
+        timeout=10,
+    )
+    resp.raise_for_status()
+    return resp.json()["token"]
 
 
 @dataclass
@@ -228,6 +252,8 @@ async def fetch_systems(cfg: BeszelConfig) -> list[BeszelSystem]:
             )
             resp.raise_for_status()
             data = resp.json()
+            if not data.get("items"):
+                raise RuntimeError(_EMPTY_SYSTEMS_ERROR)
             stats_by_id = await _fetch_latest_stats(cfg, client, headers)
 
             systems = [
@@ -253,6 +279,8 @@ async def fetch_raw_info(cfg: BeszelConfig) -> list[dict]:
             )
             resp.raise_for_status()
             data = resp.json()
+            if not data.get("items"):
+                return [{"error": _EMPTY_SYSTEMS_ERROR}]
             return [
                 {"name": item.get("name", "?"), "info": item.get("info") or {}}
                 for item in data.get("items", [])

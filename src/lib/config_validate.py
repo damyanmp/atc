@@ -338,6 +338,22 @@ def validate(
                 hint=f"atc secrets set <name>, then set {path.rsplit('.', 1)[-1]}: keychain:<name>",
                 line=line_of(path)))
 
+    # ── deprecations ─────────────────────────────────────────────────────────
+    bz = data.get("beszel")
+    if isinstance(bz, dict):
+        has_key = bool(bz.get("api_key"))
+        has_login = bool(bz.get("email")) and bool(bz.get("password"))
+        if has_login and not has_key:
+            rep.findings.append(Finding(
+                "warning", "beszel.password", "email/password auth is deprecated (removal planned in 0.8.0)",
+                hint="create an API key in Beszel > Settings > API Keys, set beszel.api_key, "
+                     "then remove email/password",
+                line=line_of("beszel.password")))
+        elif has_login and has_key:
+            rep.findings.append(Finding(
+                "info", "beszel.password", "api_key is used; email/password are ignored and can be removed",
+                line=line_of("beszel.password")))
+
     # ── file permissions ─────────────────────────────────────────────────────
     if os.name == "posix":
         mode = stat.S_IMODE(config_path.stat().st_mode)

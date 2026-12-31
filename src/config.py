@@ -173,9 +173,9 @@ class SSHConfig:
 @dataclass
 class BeszelConfig:
     host: str
-    api_key: str = ""     # legacy fallback: a pre-generated, finite-lived JWT
-    email: str = ""        # preferred: user login — a fresh token is minted per call
-    password: str = ""     # preferred: user login password
+    api_key: str = ""     # preferred: static user token (hub 0.22+ Settings > API Keys)
+    email: str = ""        # deprecated fallback: user login (removal planned in 0.8.0)
+    password: str = ""     # deprecated fallback: user login password
     port: int = 443
     https: bool = True
     verify_ssl: bool = False
@@ -188,6 +188,11 @@ class BeszelConfig:
     @property
     def has_login(self) -> bool:
         return bool(self.email and self.password)
+
+    @property
+    def auth_mode(self) -> str:
+        """"api_key" or "login". The API key wins when both are set."""
+        return "api_key" if self.api_key else "login"
 
 
 # ── Network ───────────────────────────────────────────────────────────────────
@@ -659,8 +664,8 @@ def build_config(raw: dict, config_path: Path, resolve: Callable[[str, str], str
         )
         if not beszel.has_login and not beszel.api_key:
             raise ValueError(
-                "beszel config needs either 'email'+'password' (preferred — atc mints "
-                "a fresh token on every call, nothing to rotate) or a legacy 'api_key'."
+                "beszel config needs 'api_key' (Beszel > Settings > API Keys, hub 0.22+) "
+                "or the deprecated 'email'+'password'."
             )
 
     # Pi-hole
