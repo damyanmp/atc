@@ -7,6 +7,8 @@ track breaking config/CLI changes.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-31
+
 ### Changed
 - Beszel: a static API key (`beszel.api_key`, hub 0.22+ Settings > API Keys)
   is now the preferred auth and wins when both it and email/password are set.
