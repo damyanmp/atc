@@ -4890,22 +4890,113 @@ def _jwt_exp_days_remaining(token: str) -> float | None:
     return (exp - time.time()) / 86400
 
 
+def _acars_beszel_findings(
+    health,
+    cpu_warn: float, cpu_crit: float,
+    mem_warn: float, mem_crit: float,
+    disk_warn: float, disk_crit: float,
+    inode_warn: float, inode_crit: float,
+    now: float | None = None,
+) -> list[dict]:
+    """Turn a BeszelHealth into acars findings. Pure — tested directly.
+
+    Paused systems are skipped entirely; a down system reports only that it's
+    down (its other numbers are stale). 0.22-only fields are skipped when an
+    older agent doesn't report them, never read as zero."""
+    import time as _time
+
+    now = _time.time() if now is None else now
+    result: list[dict] = []
+
+    def add(text: str, sev: str) -> None:
+        result.append({"text": text, "severity": sev})
+
+    def ago(ts: int) -> str:
+        secs = max(0, now - ts)
+        if secs < 3600:
+            return f"{secs / 60:.0f}m"
+        if secs < 172800:
+            return f"{secs / 3600:.0f}h"
+        return f"{secs / 86400:.0f}d"
+
+    live: dict[str, str] = {}   # system id -> name, for systems that are up
+    for s in health.systems:
+        if s.status == "paused":
+            # deliberately paused monitoring in Beszel — not an incident
+            continue
+        if not s.online:
+            seen = f", last seen {ago(s.last_seen)} ago" if s.last_seen else ""
+            add(f"{s.name} — {s.status}{seen}", "CRIT")
+            continue
+        live[s.id] = s.name
+        for label, val, warn, crit in (
+            ("CPU", s.cpu_percent, cpu_warn, cpu_crit),
+            ("Mem", s.mem_percent, mem_warn, mem_crit),
+            ("Disk", s.disk_percent, disk_warn, disk_crit),
+            ("Inodes", s.inode_percent, inode_warn, inode_crit),
+        ):
+            if val is None:
+                continue
+            if val >= crit:
+                add(f"{s.name} — {label} {val:.0f}%", "CRIT")
+            elif val >= warn:
+                add(f"{s.name} — {label} {val:.0f}%", "WARN")
+        if s.pending_updates:
+            if s.security_updates:
+                add(f"{s.name} — {s.security_updates} security update(s) pending "
+                    f"({s.pending_updates} total)", "WARN")
+            else:
+                add(f"{s.name} — {s.pending_updates} package update(s) pending", "INFO")
+
+    for c in health.containers:
+        host = live.get(c.system_id)
+        if host is None:
+            continue
+        label = f"{c.stack}/{c.name}" if c.stack and c.stack != c.name else c.name
+        if c.crashed:
+            add(f"{host} — container {label} crashed ({c.status})", "CRIT")
+        else:
+            add(f"{host} — container {label} unhealthy ({c.status})", "WARN")
+    for u in health.services:
+        host = live.get(u.system_id)
+        if host is None:
+            continue
+        if u.state == "failed":
+            add(f"{host} — service {u.name} failed", "WARN")
+        else:
+            add(f"{host} — timer {u.name} inactive (won't fire)", "WARN")
+    for d in health.disks:
+        host = live.get(d.system_id)
+        if host is None:
+            continue
+        add(f"{host} — {d.kind} {d.name}: {d.detail}", d.severity)
+    for coll, err in sorted(health.unreadable.items()):
+        if "404" in err:
+            continue   # pre-0.22 hub: the collection doesn't exist
+        add(f"beszel — couldn't read {coll}: {err[:120]}", "INFO")
+    return result
+
+
 def _acars_fetch_beszel(
     cfg,
     cpu_warn: float, cpu_crit: float,
     mem_warn: float, mem_crit: float,
     disk_warn: float, disk_crit: float,
     token_warn_days: int,
+    inode_warn: float = 85.0, inode_crit: float = 95.0,
 ) -> list[dict]:
-    """Beszel system health: down systems, resource thresholds, and API
-    token expiry. Returns [{text, severity}], raises on real fetch errors.
+    """Beszel: down systems, resource thresholds (CPU/Mem/Disk/Inodes),
+    pending updates, unhealthy/crashed containers, failed systemd units,
+    SMART/RAID and ZFS pool health, and API key expiry. Returns
+    [{text, severity}], raises on real fetch errors.
 
     Note: an expired/invalid Beszel token doesn't raise or 401 — PocketBase
-    silently returns zero systems for it — so we proactively check the
-    token's own JWT `exp` claim here rather than relying on the systems
-    list coming back empty (which would otherwise report false-clean).
+    silently returns zero systems for it (fetch raises on that) — and the
+    key's own JWT `exp` claim is checked here as an early warning.
     """
     import asyncio as _asyncio
+
+    from lib.beszel import fetch_health
 
     result: list[dict] = []
 
@@ -4922,30 +5013,10 @@ def _acars_fetch_beszel(
                 "severity": "WARN",
             })
 
-    systems = _asyncio.run(fetch_beszel(cfg))
-    for s in systems:
-        if s.error:
-            # fetch-level failure (network/auth), not a per-system status
-            raise RuntimeError(s.error)
-        if s.status == "paused":
-            # deliberately paused monitoring in Beszel — not an incident
-            continue
-        if not s.online:
-            result.append({"text": f"{s.name} — {s.status}", "severity": "CRIT"})
-            continue
-        if s.cpu_percent >= cpu_crit:
-            result.append({"text": f"{s.name} — CPU {s.cpu_percent:.0f}%", "severity": "CRIT"})
-        elif s.cpu_percent >= cpu_warn:
-            result.append({"text": f"{s.name} — CPU {s.cpu_percent:.0f}%", "severity": "WARN"})
-        if s.mem_percent >= mem_crit:
-            result.append({"text": f"{s.name} — Mem {s.mem_percent:.0f}%", "severity": "CRIT"})
-        elif s.mem_percent >= mem_warn:
-            result.append({"text": f"{s.name} — Mem {s.mem_percent:.0f}%", "severity": "WARN"})
-        if s.disk_percent >= disk_crit:
-            result.append({"text": f"{s.name} — Disk {s.disk_percent:.0f}%", "severity": "CRIT"})
-        elif s.disk_percent >= disk_warn:
-            result.append({"text": f"{s.name} — Disk {s.disk_percent:.0f}%", "severity": "WARN"})
-
+    health = _asyncio.run(fetch_health(cfg))
+    result += _acars_beszel_findings(
+        health, cpu_warn, cpu_crit, mem_warn, mem_crit, disk_warn, disk_crit, inode_warn, inode_crit,
+    )
     return result
 
 
@@ -5330,7 +5401,14 @@ def _acars_next(source: str, message: str) -> str:
     if source == "Beszel":
         if host.startswith("beszel-api-key"):
             return ""   # the message already says how to regenerate it
-        if re.search(r"— (CPU|Mem|Disk) ", message):
+        if host == "beszel":
+            return ""
+        m = re.search(r"— container (?:[^/\s]+/)?(\S+) ", message)
+        if m:
+            return f"atc docker logs {m.group(1)}"
+        if re.search(r"update\(s\) pending", message):
+            return "atc update hosts"
+        if re.search(r"— (CPU|Mem|Disk|Inodes) |— (disk|pool) ", message):
             return f"atc get {host}"
         return f"atc logs -H {host} --since 1h"
     if source == "Loki":
@@ -5411,6 +5489,10 @@ def cmd_acars(
     beszel_disk_warn: float = typer.Option(85.0, "--beszel-disk-warn", help="Warn when Beszel host Disk % ≥ this"),
     beszel_disk_crit: float = typer.Option(95.0, "--beszel-disk-crit", help="Critical when Beszel host Disk % ≥ this"),
     beszel_token_warn_days: int = typer.Option(14, "--beszel-token-warn-days", help="Warn when the Beszel API key expires within N days"),
+    beszel_inode_warn: float = typer.Option(
+        85.0, "--beszel-inode-warn", help="Warn when Beszel host root inodes % ≥ this (agent 0.22+)"),
+    beszel_inode_crit: float = typer.Option(
+        95.0, "--beszel-inode-crit", help="Critical when Beszel host root inodes % ≥ this (agent 0.22+)"),
     output: str = typer.Option("table", "-o", "--output", help="table | json"),
     strict: bool = typer.Option(
         False, "--strict",
@@ -5483,6 +5565,7 @@ def cmd_acars(
                 beszel_mem_warn, beszel_mem_crit,
                 beszel_disk_warn, beszel_disk_crit,
                 beszel_token_warn_days,
+                beszel_inode_warn, beszel_inode_crit,
             )
         if cfg.loki:
             coros["loki"] = _sync(_acars_fetch_loki, cfg.loki)

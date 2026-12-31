@@ -18,7 +18,19 @@ object carries the headline numbers (keys as of agent 0.21):
   la    – load average [1, 5, 15]
   dt    – dashboard temperature (°C) — NOT disk total
   v     – agent version string
-  t, ct, sv, pu – thread count, connection type, services, pending updates
+  t, ct – thread count, connection type
+Added in agent 0.22 (absent from older agents — read as unknown, never zero):
+  pu    – package updates [installable, security, phased] (security omitted
+          when unknown, phased only for apt when > 0; installable excludes phased)
+  ip    – root filesystem inode used %
+  sv    – systemd services [total, failed]
+  cn    – containers [running, with issues]
+  ls    – last seen (unix seconds)
+
+fetch_health() also reads the 0.22 per-item collections, one request each:
+containers (failing health checks + crashed), systemd_services (failed units,
+inactive timers), smart_devices (FAILED/WARNING, incl. Linux MD RAID) and
+zfs_pools (health, scrub, vdev errors).
 
 GET /api/collections/system_stats/records — time series. The newest
 type="1m" record per system has the detail (`stats` keys as of agent 0.21):
@@ -36,6 +48,7 @@ NICs are all listed), so network rates prefer the sum of physical NICs from
 """
 from __future__ import annotations
 
+import asyncio
 import re
 import sys
 from dataclasses import dataclass, field
@@ -121,10 +134,55 @@ class BeszelSystem:
     error: str = ""
     raw_info: dict = field(default_factory=dict)
     raw_stats: dict = field(default_factory=dict)
+    # Agent 0.22+ fields; None = the agent didn't report it.
+    id: str = ""
+    agent_version: str = ""
+    pending_updates: int | None = None     # installable, phased excluded
+    security_updates: int | None = None
+    inode_percent: float | None = None
+    last_seen: int | None = None           # unix seconds
 
     @property
     def online(self) -> bool:
         return self.status == "up"
+
+
+@dataclass
+class BeszelContainerIssue:
+    """A container whose health check fails, or that stopped with an error."""
+    system_id: str
+    name: str
+    stack: str
+    status: str
+    crashed: bool   # False = running but unhealthy
+
+
+@dataclass
+class BeszelServiceIssue:
+    """A failed systemd unit, or a timer that is inactive (won't fire)."""
+    system_id: str
+    name: str
+    state: str      # "failed" | "inactive"
+
+
+@dataclass
+class BeszelDiskIssue:
+    """A disk/array (SMART, incl. Linux MD RAID) or ZFS pool with a problem."""
+    system_id: str
+    kind: str       # "disk" | "pool"
+    name: str
+    detail: str
+    severity: str   # "CRIT" | "WARN"
+
+
+@dataclass
+class BeszelHealth:
+    systems: list[BeszelSystem]
+    containers: list[BeszelContainerIssue] = field(default_factory=list)
+    services: list[BeszelServiceIssue] = field(default_factory=list)
+    disks: list[BeszelDiskIssue] = field(default_factory=list)
+    # collection -> error, for optional reads that failed (older hub = 404)
+    unreadable: dict[str, str] = field(default_factory=dict)
 
 
 def _num(v) -> float | None:
@@ -206,7 +264,97 @@ def parse_system(item: dict, stats: dict | None = None) -> BeszelSystem:
         disk_write_bps=dio[1] if dio else None,
         raw_info=info,
         raw_stats=stats,
+        id=item.get("id", ""),
+        agent_version=str(info.get("v") or ""),
+        pending_updates=_list_int(info.get("pu"), 0),
+        security_updates=_list_int(info.get("pu"), 1),
+        inode_percent=_num(info.get("ip")) if info.get("ip") else None,
+        last_seen=int(info["ls"]) if _num(info.get("ls")) else None,
     )
+
+
+def _list_int(v, i: int) -> int | None:
+    if isinstance(v, list) and len(v) > i and _num(v[i]) is not None:
+        return int(v[i])
+    return None
+
+
+_CRASHED_EXIT = re.compile(r"^Exited \((\d+)\)")
+
+
+def is_crashed_status(status: str) -> bool:
+    """Beszel's own rule (container.IsCrashedStatus): restarting, dead, or
+    exited with a code other than 0 (clean) / 143 (SIGTERM from docker stop)."""
+    s = (status or "").strip()
+    if s.startswith(("Restarting", "Dead")):
+        return True
+    m = _CRASHED_EXIT.match(s)
+    return bool(m) and m.group(1) not in ("0", "143")
+
+
+# Server-side prefilters (PocketBase); Python re-checks the exact rule.
+_CONTAINER_FILTER = "health=3 || status~'Exited (' || status~'Restarting' || status~'Dead'"
+_SERVICE_FILTER = "state=2 || (name~'.timer' && state=1)"
+_SMART_FILTER = "state='FAILED' || state='WARNING'"
+_POOL_OK = "ONLINE"
+
+
+def parse_containers(items: list[dict]) -> list[BeszelContainerIssue]:
+    out = []
+    for it in items:
+        status = it.get("status") or ""
+        unhealthy = _num(it.get("health")) == 3
+        crashed = not unhealthy and is_crashed_status(status)
+        if unhealthy or crashed:
+            out.append(BeszelContainerIssue(
+                it.get("system", ""), it.get("name", "?"), it.get("stack") or "", status, crashed))
+    return out
+
+
+def parse_services(items: list[dict]) -> list[BeszelServiceIssue]:
+    out = []
+    for it in items:
+        name, state = it.get("name", "?"), _num(it.get("state"))
+        if state == 2:
+            out.append(BeszelServiceIssue(it.get("system", ""), name, "failed"))
+        elif state == 1 and name.endswith(".timer"):
+            out.append(BeszelServiceIssue(it.get("system", ""), name, "inactive"))
+    return out
+
+
+def parse_smart(items: list[dict]) -> list[BeszelDiskIssue]:
+    out = []
+    for it in items:
+        state = (it.get("state") or "").upper()
+        if state not in ("FAILED", "WARNING"):
+            continue
+        attrs = {a.get("n"): a.get("rs") for a in it.get("attributes") or [] if isinstance(a, dict)}
+        detail = f"{it.get('model') or it.get('type') or 'disk'} {state}"
+        sync = attrs.get("SyncAction")
+        if sync and sync not in ("idle", "none"):
+            detail += f" ({sync})"
+        out.append(BeszelDiskIssue(it.get("system", ""), "disk", it.get("name", "?"), detail,
+                                   "CRIT" if state == "FAILED" else "WARN"))
+    return out
+
+
+def parse_pools(items: list[dict]) -> list[BeszelDiskIssue]:
+    out = []
+    for it in items:
+        sid = it.get("system", "")
+        name = it.get("name") or it.get("display_name") or "?"
+        health = (it.get("health") or "").upper()
+        if health and health != _POOL_OK:
+            out.append(BeszelDiskIssue(sid, "pool", name, f"pool {health}", "CRIT"))
+        scrub = it.get("scrub") or {}
+        if (_num(scrub.get("errors")) or 0) > 0:
+            out.append(BeszelDiskIssue(sid, "pool", name,
+                                       f"scrub found {int(scrub['errors'])} error(s)", "WARN"))
+        errs = sum(int(_num(v.get(k)) or 0) for v in it.get("vdevs") or [] if isinstance(v, dict)
+                   for k in ("readErrs", "writeErrs", "checksumErrs"))
+        if errs:
+            out.append(BeszelDiskIssue(sid, "pool", name, f"{errs} vdev read/write/checksum error(s)", "WARN"))
+    return out
 
 
 async def _fetch_latest_stats(
@@ -238,32 +386,78 @@ async def _fetch_latest_stats(
     return latest
 
 
+async def _read_systems(cfg: BeszelConfig, client: httpx.AsyncClient, headers: dict) -> list[BeszelSystem]:
+    resp = await client.get(
+        f"{cfg.base_url}/api/collections/systems/records",
+        headers=headers,
+        params={"perPage": 500},
+        timeout=10,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    if not data.get("items"):
+        raise RuntimeError(_EMPTY_SYSTEMS_ERROR)
+    stats_by_id = await _fetch_latest_stats(cfg, client, headers)
+    systems = [
+        parse_system(item, stats_by_id.get(item.get("id", "")))
+        for item in data.get("items", [])
+    ]
+    return sorted(systems, key=lambda s: s.name)
+
+
 async def fetch_systems(cfg: BeszelConfig) -> list[BeszelSystem]:
     """Fetch all systems from the Beszel hub API."""
     try:
         async with httpx.AsyncClient(verify=cfg.verify_ssl) as client:
             token = await _resolve_token(cfg, client)
-            headers = {"Authorization": f"Bearer {token}"}
-            resp = await client.get(
-                f"{cfg.base_url}/api/collections/systems/records",
-                headers=headers,
-                params={"perPage": 500},
-                timeout=10,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            if not data.get("items"):
-                raise RuntimeError(_EMPTY_SYSTEMS_ERROR)
-            stats_by_id = await _fetch_latest_stats(cfg, client, headers)
-
-            systems = [
-                parse_system(item, stats_by_id.get(item.get("id", "")))
-                for item in data.get("items", [])
-            ]
-            return sorted(systems, key=lambda s: s.name)
-
+            return await _read_systems(cfg, client, {"Authorization": f"Bearer {token}"})
     except Exception as e:
         return [BeszelSystem(name="beszel", host=cfg.host, status="down", error=str(e))]
+
+
+async def _read_collection(
+    cfg: BeszelConfig, client: httpx.AsyncClient, headers: dict, name: str, filt: str | None,
+) -> list[dict]:
+    params: dict = {"perPage": 500, "skipTotal": 1}
+    if filt:
+        params["filter"] = filt
+    resp = await client.get(f"{cfg.base_url}/api/collections/{name}/records",
+                            headers=headers, params=params, timeout=10)
+    resp.raise_for_status()
+    return resp.json().get("items", [])
+
+
+async def fetch_health(cfg: BeszelConfig) -> BeszelHealth:
+    """Systems plus the 0.22 per-item findings (containers, systemd, SMART/RAID,
+    ZFS pools). Raises when the systems list itself can't be read; an optional
+    collection that fails (e.g. 404 on a pre-0.22 hub) lands in `unreadable`."""
+    async with httpx.AsyncClient(verify=cfg.verify_ssl) as client:
+        token = await _resolve_token(cfg, client)
+        headers = {"Authorization": f"Bearer {token}"}
+        systems = await _read_systems(cfg, client, headers)
+        reads = {
+            "containers": (_CONTAINER_FILTER, parse_containers),
+            "systemd_services": (_SERVICE_FILTER, parse_services),
+            "smart_devices": (_SMART_FILTER, parse_smart),
+            "zfs_pools": (None, parse_pools),
+        }
+        results = await asyncio.gather(
+            *(_read_collection(cfg, client, headers, n, f) for n, (f, _) in reads.items()),
+            return_exceptions=True,
+        )
+    health = BeszelHealth(systems=systems)
+    for (name, (_, parse)), res in zip(reads.items(), results, strict=True):
+        if isinstance(res, BaseException):
+            health.unreadable[name] = str(res) or type(res).__name__
+            continue
+        parsed = parse(res)
+        if name == "containers":
+            health.containers = parsed
+        elif name == "systemd_services":
+            health.services = parsed
+        else:
+            health.disks.extend(parsed)
+    return health
 
 
 async def fetch_raw_info(cfg: BeszelConfig) -> list[dict]:

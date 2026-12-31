@@ -7,6 +7,23 @@ track breaking config/CLI changes.
 
 ## [Unreleased]
 
+### Added
+- `atc acars` reads what Beszel 0.22 agents report (each skipped, never read
+  as zero, on older agents/hubs):
+  - containers with a failing health check (WARN) or crashed — restarting,
+    dead, or exited with a code other than 0/143 (CRIT), named with their
+    Compose stack;
+  - pending package updates: security updates WARN, others INFO;
+  - root filesystem inodes, `--beszel-inode-warn/--beszel-inode-crit`
+    (85/95);
+  - failed systemd units and inactive timers (WARN);
+  - SMART / Linux MD RAID devices in FAILED (CRIT) or WARNING (WARN, e.g.
+    resync) state, and ZFS pools not ONLINE (CRIT), with scrub or vdev
+    errors (WARN);
+  - a down system says when it was last seen.
+  Each finding's `next` points at the matching command (`atc docker logs`,
+  `atc update hosts`, `atc get`).
+
 ## [0.6.0] - 2026-12-31
 
 ### Changed

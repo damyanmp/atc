@@ -183,7 +183,8 @@ atc  Air Traffic Control — homelab management CLI
 ├── acars  --certs-warn <integer> --certs-crit <integer> --beszel-cpu-warn
 │   <float> --beszel-cpu-crit <float> --beszel-mem-warn <float>
 │   --beszel-mem-crit <float> --beszel-disk-warn <float> --beszel-disk-crit
-│   <float> --beszel-token-warn-days <integer> -o/--output <text> --strict
+│   <float> --beszel-token-warn-days <integer> --beszel-inode-warn <float>
+│   --beszel-inode-crit <float> -o/--output <text> --strict
 │   --images/--no-images  Active alerts across all configured infrastructure.
 ├── auth  Manage PIN-based access control for atc.
 │   ├── clear  Remove the PIN, disabling auth entirely.
