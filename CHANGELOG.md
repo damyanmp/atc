@@ -7,6 +7,8 @@ track breaking config/CLI changes.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-31
+
 ### Added
 - `atc acars` reads what Beszel 0.22 agents report (each skipped, never read
   as zero, on older agents/hubs):
