@@ -7,6 +7,12 @@ track breaking config/CLI changes.
 
 ## [Unreleased]
 
+### Fixed
+- The `atc` launcher clears `PYTHONPATH`/`PYTHONHOME` before starting. A
+  caller's PYTHONPATH (e.g. an agent harness venv) shadowed atc's venv and
+  broke cffi, so the encrypted keyring failed and atc prompted for secrets
+  that were already set.
+
 ## [0.7.0] - 2026-12-31
 
 ### Added

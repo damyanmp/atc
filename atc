@@ -44,4 +44,8 @@ if [[ "$_NEEDS_CONFIG" == 1 && ! -f "$CONFIG_FILE" ]]; then
     exit 1
 fi
 
+# A caller's PYTHONPATH (e.g. an agent harness's own venv) shadows atc's venv
+# packages and breaks compiled deps like cffi -> keyring. atc needs none of it.
+unset PYTHONPATH PYTHONHOME
+
 exec uv run --project "$SCRIPT_DIR" python "$SCRIPT_DIR/src/main.py" "$@"
